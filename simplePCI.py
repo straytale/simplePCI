@@ -428,6 +428,11 @@ def _payload_bytes(encoding: int) -> int:
 
 
 ASPM_NAMES = {0: "None", 1: "L0s", 2: "L1", 3: "L0s and L1"}
+# Device Capabilities 2, Max End-End TLP Prefixes (bits 23:22): the
+# 2-bit encoding is not the count itself; 00b means 4 prefixes.
+MAX_END_END_TLP_PREFIXES_DECODE = {0: 4, 1: 1, 2: 2, 3: 3}
+# Device Control 2, OBFF Enable (bits 14:13).
+OBFF_ENABLE_NAMES = {0: "Disabled", 1: "Message A", 2: "Message B", 3: "WAKE#"}
 L0S_EXIT_LATENCY_NAMES = {
     0: "<64 ns", 1: "64-128 ns", 2: "128-256 ns", 3: "256-512 ns",
     4: "512 ns-1 µs", 5: "1-2 µs", 6: "2-4 µs", 7: ">4 µs",
@@ -671,6 +676,14 @@ def decode_pcie_cap(cfg: bytes, offset: int, cap_end: int) -> dict:
     if version >= 2:
         devcap2 = _cap_u32(cfg, offset, PCIE_DEV_CAP2_OFF, cap_end)
         if devcap2 is not None:
+            # Bit layout per PCIe Base Spec Device Capabilities 2:
+            # LN System CLS is bits 15:14 (not 17:16); the 10-bit Tag
+            # fields are single bits 16/17; OBFF is bits 19:18;
+            # Extended Fmt / End-End TLP Prefix are bits 20/21;
+            # Max End-End TLP Prefixes is bits 23:22 with encoding
+            # 0->4, 1->1, 2->2, 3->3; Emergency Power Reduction
+            # Supported is bits 25:24, its Initialization Required is
+            # bit 26, and FRS Supported is bit 27.
             fields["device_capabilities_2"] = _reg(
                 devcap2, 4,
                 completion_timeout_ranges_supported=_bits(devcap2, 3, 0),
@@ -683,18 +696,25 @@ def decode_pcie_cap(cfg: bytes, offset: int, cap_end: int) -> dict:
                 no_ro_enabled_pr_pr_passing=_bit(devcap2, 10),
                 ltr_mechanism_supported=_bit(devcap2, 11),
                 tph_completer_supported=_bits(devcap2, 13, 12),
-                ln_system_cls=_bits(devcap2, 17, 16),
-                ten_bit_tag_completer_supported=_bits(devcap2, 19, 18),
-                ten_bit_tag_requester_supported=_bits(devcap2, 21, 20),
-                obff_supported=_bits(devcap2, 23, 22),
-                extended_fmt_field_supported=_bit(devcap2, 24),
-                end_end_tlp_prefix_supported=_bit(devcap2, 25),
-                max_end_end_tlp_prefixes=_bits(devcap2, 27, 26),
-                emergency_power_reduction_supported=_bit(devcap2, 28),
-                emergency_power_reduction_init_required=_bit(devcap2, 29),
+                ln_system_cls=_bits(devcap2, 15, 14),
+                ten_bit_tag_completer_supported=_bit(devcap2, 16),
+                ten_bit_tag_requester_supported=_bit(devcap2, 17),
+                obff_supported=_bits(devcap2, 19, 18),
+                extended_fmt_field_supported=_bit(devcap2, 20),
+                end_end_tlp_prefix_supported=_bit(devcap2, 21),
+                max_end_end_tlp_prefixes=MAX_END_END_TLP_PREFIXES_DECODE[
+                    _bits(devcap2, 23, 22)
+                ],
+                emergency_power_reduction_supported=_bits(devcap2, 25, 24),
+                emergency_power_reduction_init_required=_bit(devcap2, 26),
+                frs_supported=_bit(devcap2, 27),
             )
         devctl2 = _cap_u16(cfg, offset, PCIE_DEV_CTL2_OFF, cap_end)
         if devctl2 is not None:
+            # Device Control 2: bit 11 is Emergency Power Reduction
+            # Request, bit 12 is End-End TLP Prefix Blocking, and
+            # OBFF Enable is the 2-bit field at bits 14:13.
+            obff_enable = _bits(devctl2, 14, 13)
             fields["device_control_2"] = _reg(
                 devctl2, 2,
                 completion_timeout_value=_bits(devctl2, 3, 0),
@@ -705,8 +725,10 @@ def decode_pcie_cap(cfg: bytes, offset: int, cap_end: int) -> dict:
                 ido_request_enable=_bit(devctl2, 8),
                 ido_completion_enable=_bit(devctl2, 9),
                 ltr_mechanism_enable=_bit(devctl2, 10),
-                obff_enable=_bits(devctl2, 13, 11),
-                end_end_tlp_prefix_blocking=_bit(devctl2, 14),
+                emergency_power_reduction_request=_bit(devctl2, 11),
+                end_end_tlp_prefix_blocking=_bit(devctl2, 12),
+                obff_enable=obff_enable,
+                obff_enable_name=OBFF_ENABLE_NAMES[obff_enable],
                 initiate_flr=_bit(devctl2, 15),
             )
         linkcap2 = _cap_u32(cfg, offset, PCIE_LINK_CAP2_OFF, cap_end)
@@ -1648,16 +1670,71 @@ def decode_header(cfg: bytes) -> dict:
 
     def bars(count):
         result = []
-        for i in range(count):
+        i = 0
+        while i < count:
             bar, = struct.unpack_from("<I", cfg, 0x10 + i * 4)
+            is_io = bool(bar & 0x1)
+            mem_type = (bar >> 1) & 0x3
+            prefetchable = bool(bar & 0x8) and not is_io
+            if not is_io and mem_type == 0x2:
+                # 64-bit memory BAR: BARn+1 holds address bits 63:32,
+                # so the pair is a single BAR, not two independent
+                # ones. ``value`` is the merged 64-bit base address;
+                # the raw dwords are kept for debugging.
+                address_low = bar & 0xFFFFFFF0
+                if i + 1 < count:
+                    high, = struct.unpack_from("<I", cfg, 0x10 + (i + 1) * 4)
+                    address = (high << 32) | address_low
+                    result.append(
+                        {
+                            "index": i,
+                            "value": address,
+                            "value_hex": f"0x{address:016X}",
+                            "kind": decode_bar(bar),
+                            "prefetchable": prefetchable,
+                            "address": address,
+                            "address_hex": f"0x{address:016X}",
+                            "raw_low": bar,
+                            "raw_low_hex": f"0x{bar:08X}",
+                            "raw_high": high,
+                            "raw_high_hex": f"0x{high:08X}",
+                        }
+                    )
+                    i += 2
+                else:
+                    # Truncated 64-bit BAR in the last header slot:
+                    # no upper dword exists, so report the low half
+                    # alone instead of reading past the BAR block.
+                    result.append(
+                        {
+                            "index": i,
+                            "value": address_low,
+                            "value_hex": f"0x{address_low:016X}",
+                            "kind": decode_bar(bar),
+                            "prefetchable": prefetchable,
+                            "address": address_low,
+                            "address_hex": f"0x{address_low:016X}",
+                            "raw_low": bar,
+                            "raw_low_hex": f"0x{bar:08X}",
+                            "raw_high": None,
+                            "raw_high_hex": None,
+                        }
+                    )
+                    i += 1
+                continue
+            address = (bar & 0xFFFFFFFC) if is_io else (bar & 0xFFFFFFF0)
             result.append(
                 {
                     "index": i,
                     "value": bar,
                     "value_hex": f"0x{bar:08X}",
                     "kind": decode_bar(bar),
+                    "prefetchable": prefetchable,
+                    "address": address,
+                    "address_hex": f"0x{address:08X}",
                 }
             )
+            i += 1
         return result
 
     htype = header["header_type"]
@@ -1733,13 +1810,25 @@ def render_header(header: dict):
     field(0x0E, "7:0", "Header Type", "RO", header["header_type_raw"], 2)
     field(0x0F, "7:0", "BIST", "RO/WO", header["bist"], 2)
 
-    htype = header["header_type"]
-    if htype == PCI_HEADER_TYPE_NORMAL:
-        for bar in header["bars"]:
+    def render_bar(bar):
+        # A merged 64-bit BAR spans two header dwords: show the
+        # combined 64-bit address once, labelled with both indices.
+        if bar["kind"].startswith("Mem64"):
+            if bar.get("raw_high") is not None:
+                label = f"BAR{bar['index']}-{bar['index'] + 1} ({bar['kind']})"
+            else:
+                label = f"BAR{bar['index']} ({bar['kind']})"
+            field(0x10 + bar["index"] * 4, "63:0", label, "RW", bar["value"], 16)
+        else:
             field(
                 0x10 + bar["index"] * 4, "31:0",
                 f"BAR{bar['index']} ({bar['kind']})", "RW", bar["value"], 8,
             )
+
+    htype = header["header_type"]
+    if htype == PCI_HEADER_TYPE_NORMAL:
+        for bar in header["bars"]:
+            render_bar(bar)
         field(0x28, "31:0", "CardBus CIS Ptr", "RO", header["cardbus_cis_ptr"], 8)
         field(0x2C, "15:0", "Subsystem Vendor ID", "RO", header["subsystem_vendor_id"], 4)
         field(0x2E, "15:0", "Subsystem ID", "RO", header["subsystem_id"], 4)
@@ -1751,10 +1840,7 @@ def render_header(header: dict):
         field(0x3F, "7:0", "Max_Lat", "RO", header["max_lat"], 2)
     elif htype == PCI_HEADER_TYPE_BRIDGE:
         for bar in header["bars"]:
-            field(
-                0x10 + bar["index"] * 4, "31:0",
-                f"BAR{bar['index']} ({bar['kind']})", "RW", bar["value"], 8,
-            )
+            render_bar(bar)
         field(0x18, "7:0", "Primary Bus", "RW", header["primary_bus"], 2)
         field(0x19, "7:0", "Secondary Bus", "RW", header["secondary_bus"], 2)
         field(0x1A, "7:0", "Subordinate Bus", "RW", header["subordinate_bus"], 2)
@@ -1792,7 +1878,7 @@ _LABEL_TOKENS = {
     "atomicop": "AtomicOp", "bar": "BAR", "bars": "BARs", "bcr": "BCR",
     "bir": "BIR", "cas": "CAS", "cls": "CLS", "cm": "CM", "crs": "CRS",
     "dl": "DL", "dllp": "DLLP", "dpc": "DPC", "dw": "DW", "ecrc": "ECRC",
-    "err": "ERR", "flr": "FLR", "fmt": "Fmt", "gts": "GT/s", "id": "ID",
+    "err": "ERR", "flr": "FLR", "fmt": "Fmt", "frs": "FRS", "gts": "GT/s", "id": "ID",
     "ido": "IDO", "l0s": "L0s", "l1": "L1", "l11": "L1.1", "l12": "L1.2",
     "ln": "LN", "ltr": "LTR", "mrl": "MRL", "obff": "OBFF", "pcie": "PCIe",
     "pci": "PCI", "pio": "PIO", "pm": "PM", "pme": "PME", "rp": "RP",
