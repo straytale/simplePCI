@@ -6,6 +6,7 @@ No real PCI hardware is touched: all sysfs reads/writes are mocked.
 
 import contextlib
 import io
+import json
 import struct
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,110 @@ def make_cfg(size=4096, header_type=0):
     cfg[0x70] = 0x05  # MSI cap at 0x70
     cfg[0x71] = 0x00  # end of list
     return bytes(cfg)
+
+
+def make_rich_cfg():
+    """Synthetic config space exercising every batch-3 decoder.
+
+    PCIe cap at 0x50 (Root Port, slot implemented, version 2), then an
+    Extended Capability chain: AER -> ACS -> SR-IOV -> Resizable BAR ->
+    Secondary PCIe -> DPC -> L1 PM Substates.
+    """
+    cfg = bytearray(make_cfg())
+    # Move the MSI cap past the full 0x3C-byte PCIe capability so the
+    # Root/V2 registers at 0x50+0x20..0x38 do not overlap it.
+    cfg[0x51] = 0x90
+    cfg[0x70] = 0x00
+    cfg[0x71] = 0x00
+    cfg[0x90] = 0x05  # MSI cap at 0x90
+    cfg[0x91] = 0x00  # end of list
+    # --- PCIe Capability registers (cap base 0x50) ---
+    struct.pack_into("<H", cfg, 0x50 + 0x02, 2 | (4 << 4) | (1 << 8) | (5 << 9))
+    struct.pack_into("<I", cfg, 0x50 + 0x04, 2 | (1 << 5) | (3 << 6) | (2 << 9) | (1 << 15) | (1 << 28))
+    struct.pack_into("<H", cfg, 0x50 + 0x08, 0x3 | (1 << 5) | (2 << 12))
+    struct.pack_into("<H", cfg, 0x50 + 0x0A, (1 << 0) | (1 << 5))
+    struct.pack_into("<I", cfg, 0x50 + 0x0C, 4 | (16 << 4) | (3 << 10) | (2 << 12) | (3 << 15) | (1 << 18) | (7 << 24))
+    struct.pack_into("<H", cfg, 0x50 + 0x10, 2 | (1 << 6))
+    struct.pack_into("<H", cfg, 0x50 + 0x12, 3 | (8 << 4) | (1 << 12) | (1 << 13))
+    struct.pack_into("<I", cfg, 0x50 + 0x14, (1 << 0) | (1 << 1) | (1 << 6) | (25 << 7) | (1 << 15) | (3 << 19))
+    struct.pack_into("<H", cfg, 0x50 + 0x18, (1 << 5) | (1 << 8))
+    struct.pack_into("<H", cfg, 0x50 + 0x1A, (1 << 5) | (1 << 6))
+    struct.pack_into("<H", cfg, 0x50 + 0x1C, (1 << 2) | (1 << 3))
+    struct.pack_into("<H", cfg, 0x50 + 0x1E, 1)
+    struct.pack_into("<I", cfg, 0x50 + 0x20, 0x0300 | (1 << 16))
+    struct.pack_into("<I", cfg, 0x50 + 0x24, 3 | (1 << 4) | (1 << 5) | (1 << 11))
+    struct.pack_into("<H", cfg, 0x50 + 0x28, 6 | (1 << 5) | (1 << 10))
+    struct.pack_into("<I", cfg, 0x50 + 0x2C, (0b1111 << 1) | (1 << 8))
+    struct.pack_into("<H", cfg, 0x50 + 0x30, 4 | (1 << 6))
+    struct.pack_into("<H", cfg, 0x50 + 0x32, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4))
+    struct.pack_into("<I", cfg, 0x50 + 0x34, 1)
+
+    def ext(off, cid, nxt, ver=1):
+        struct.pack_into("<I", cfg, off, cid | (ver << 16) | (nxt << 20))
+
+    # --- AER at 0x100 ---
+    ext(0x100, 0x0001, 0x160, ver=2)
+    struct.pack_into("<I", cfg, 0x100 + 0x04, (1 << 4) | (1 << 14))
+    struct.pack_into("<I", cfg, 0x100 + 0x08, 1 << 12)
+    struct.pack_into("<I", cfg, 0x100 + 0x0C, 1 << 14)
+    struct.pack_into("<I", cfg, 0x100 + 0x10, (1 << 6) | (1 << 13))
+    struct.pack_into("<I", cfg, 0x100 + 0x14, 1 << 0)
+    struct.pack_into("<I", cfg, 0x100 + 0x18, 4 | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8))
+    struct.pack_into("<I", cfg, 0x100 + 0x1C, 0xDEADBEEF)
+    struct.pack_into("<I", cfg, 0x100 + 0x2C, 0x7)
+    struct.pack_into("<I", cfg, 0x100 + 0x30, (1 << 0) | (1 << 2) | (1 << 4) | (3 << 27))
+    struct.pack_into("<I", cfg, 0x100 + 0x34, 0x0300 | (0x0500 << 16))
+    # --- ACS at 0x160 ---
+    ext(0x160, 0x000D, 0x180)
+    struct.pack_into("<H", cfg, 0x160 + 0x04, 0x7F)
+    struct.pack_into("<H", cfg, 0x160 + 0x06, (1 << 0) | (1 << 2) | (1 << 4))
+    struct.pack_into("<I", cfg, 0x160 + 0x08, 0x00000003)
+    # --- SR-IOV at 0x180 ---
+    ext(0x180, 0x0010, 0x1C0)
+    struct.pack_into("<I", cfg, 0x180 + 0x04, (1 << 1) | (3 << 21))
+    struct.pack_into("<H", cfg, 0x180 + 0x08, (1 << 0) | (1 << 3))
+    struct.pack_into("<H", cfg, 0x180 + 0x0C, 8)
+    struct.pack_into("<H", cfg, 0x180 + 0x0E, 64)
+    struct.pack_into("<H", cfg, 0x180 + 0x10, 4)
+    struct.pack_into("<H", cfg, 0x180 + 0x14, 256)
+    struct.pack_into("<H", cfg, 0x180 + 0x16, 2)
+    struct.pack_into("<H", cfg, 0x180 + 0x1A, 0x1235)
+    struct.pack_into("<I", cfg, 0x180 + 0x1C, (1 << 0) | (1 << 9))
+    struct.pack_into("<I", cfg, 0x180 + 0x20, 1 << 9)
+    struct.pack_into("<I", cfg, 0x180 + 0x24, 0xFE00000C)
+    # --- Resizable BAR at 0x1C0 (2 BARs) ---
+    ext(0x1C0, 0x0015, 0x200)
+    struct.pack_into("<I", cfg, 0x1C0 + 0x04, 0 | (1 << 3) | (((1 << 0) | (1 << 1) | (1 << 8)) << 12))
+    struct.pack_into("<I", cfg, 0x1C0 + 0x08, 0 | (8 << 8))
+    struct.pack_into("<I", cfg, 0x1C0 + 0x0C, 2 | (((1 << 0) | (1 << 2)) << 12))
+    struct.pack_into("<I", cfg, 0x1C0 + 0x10, 2 | (2 << 8))
+    # --- Secondary PCIe at 0x200 ---
+    ext(0x200, 0x0019, 0x240)
+    struct.pack_into("<I", cfg, 0x200 + 0x04, (1 << 0) | (1 << 1))
+    struct.pack_into("<I", cfg, 0x200 + 0x08, (1 << 3) | (1 << 5))
+    for lane in range(8):
+        struct.pack_into("<H", cfg, 0x200 + 0x0C + lane * 2, lane | (1 << 4) | (2 << 8) | (3 << 12))
+    # --- DPC at 0x240 ---
+    ext(0x240, 0x001D, 0x280)
+    struct.pack_into("<H", cfg, 0x240 + 0x04, 9 | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 11))
+    struct.pack_into("<H", cfg, 0x240 + 0x06, (1 << 0) | (1 << 1) | (1 << 2))
+    struct.pack_into("<H", cfg, 0x240 + 0x08, 1 | (1 << 3))
+    struct.pack_into("<H", cfg, 0x240 + 0x0A, 0x0300)
+    struct.pack_into("<I", cfg, 0x240 + 0x0C, 1 << 4)
+    # --- L1 PM Substates at 0x280 ---
+    ext(0x280, 0x001E, 0)
+    struct.pack_into("<I", cfg, 0x280 + 0x04, 0x1F | (20 << 8) | (1 << 16) | (10 << 24))
+    struct.pack_into("<I", cfg, 0x280 + 0x08, (1 << 2) | (1 << 3) | (5 << 4) | (20 << 8) | (1 << 16) | (10 << 24))
+    struct.pack_into("<I", cfg, 0x280 + 0x0C, 1 | (10 << 3))
+    return bytes(cfg)
+
+
+def ext_fields(cfg, cap_id):
+    """Return the decoded fields dict for one Extended Capability ID."""
+    for entry in sp.decode_extended_capabilities(cfg):
+        if entry["id"] == cap_id:
+            return entry["fields"]
+    raise AssertionError(f"extended capability 0x{cap_id:04X} not found")
 
 
 class TestNormalizeBdf(unittest.TestCase):
@@ -319,6 +424,308 @@ class TestMain(unittest.TestCase):
     def test_failed_action_exits_1(self):
         with patch.object(sp, "flr", return_value=False):
             self.assertEqual(self.run_main(["-s", "03:00.0", "--flr", "--yes"]), 1)
+
+
+class TestDecodePcieCap(unittest.TestCase):
+    def setUp(self):
+        caps = sp.decode_capabilities(make_rich_cfg())
+        self.pcie = next(c for c in caps if c["id"] == 0x10)["fields"]
+
+    def test_capabilities_register(self):
+        cap = self.pcie["pcie_capabilities"]
+        self.assertEqual(cap["capability_version"], 2)
+        self.assertEqual(cap["device_port_type"], 4)
+        self.assertEqual(cap["device_port_type_name"], "Root Port")
+        self.assertTrue(cap["slot_implemented"])
+        self.assertEqual(cap["interrupt_message_number"], 5)
+
+    def test_device_capabilities_and_status(self):
+        devcap = self.pcie["device_capabilities"]
+        self.assertEqual(devcap["max_payload_size_supported"], 2)
+        self.assertEqual(devcap["max_payload_size_supported_bytes"], 512)
+        self.assertTrue(devcap["function_level_reset_capability"])
+        devstatus = self.pcie["device_status"]
+        self.assertTrue(devstatus["correctable_error_detected"])
+        self.assertTrue(devstatus["transactions_pending"])
+        self.assertFalse(devstatus["fatal_error_detected"])
+
+    def test_link_capabilities_and_status(self):
+        linkcap = self.pcie["link_capabilities"]
+        self.assertEqual(linkcap["max_link_speed"], 4)
+        self.assertIn("Gen4", linkcap["max_link_speed_name"])
+        self.assertEqual(linkcap["maximum_link_width"], 16)
+        self.assertEqual(linkcap["aspm_support"], 3)
+        self.assertEqual(linkcap["port_number"], 7)
+        linkstatus = self.pcie["link_status"]
+        self.assertEqual(linkstatus["current_link_speed"], 3)
+        self.assertIn("Gen3", linkstatus["current_link_speed_name"])
+        self.assertEqual(linkstatus["negotiated_link_width"], 8)
+        self.assertFalse(linkstatus["link_training"])
+        self.assertTrue(linkstatus["data_link_layer_link_active"])
+
+    def test_slot_and_root_registers(self):
+        slotcap = self.pcie["slot_capabilities"]
+        self.assertTrue(slotcap["hot_plug_capable"])
+        self.assertEqual(slotcap["physical_slot_number"], 3)
+        self.assertEqual(slotcap["slot_power_limit_value"], 25)
+        slotstatus = self.pcie["slot_status"]
+        self.assertTrue(slotstatus["presence_detect_state"])
+        self.assertTrue(slotstatus["mrl_sensor_state"])
+        rootstatus = self.pcie["root_status"]
+        self.assertEqual(rootstatus["pme_requester_id"], 0x0300)
+        self.assertTrue(rootstatus["pme_status"])
+
+    def test_version2_registers(self):
+        self.assertTrue(self.pcie["device_capabilities_2"]["ltr_mechanism_supported"])
+        self.assertTrue(self.pcie["device_capabilities_2"]["ari_forwarding_supported"])
+        devctl2 = self.pcie["device_control_2"]
+        self.assertEqual(devctl2["completion_timeout_value"], 6)
+        self.assertFalse(devctl2["initiate_flr"])
+        self.assertEqual(
+            self.pcie["link_capabilities_2"]["supported_link_speeds"],
+            ["2.5 GT/s (Gen1)", "5.0 GT/s (Gen2)", "8.0 GT/s (Gen3)", "16.0 GT/s (Gen4)"],
+        )
+        self.assertEqual(self.pcie["link_control_2"]["target_link_speed"], 4)
+        self.assertTrue(self.pcie["link_status_2"]["equalization_8gts_complete"])
+
+    def test_endpoint_v1_has_no_slot_root_or_v2(self):
+        cfg = bytearray(make_cfg())
+        struct.pack_into("<H", cfg, 0x50 + 0x02, 1)  # version 1, Endpoint, no slot
+        caps = sp.decode_capabilities(bytes(cfg))
+        fields = next(c for c in caps if c["id"] == 0x10)["fields"]
+        self.assertNotIn("slot_capabilities", fields)
+        self.assertNotIn("root_control", fields)
+        self.assertNotIn("device_capabilities_2", fields)
+        self.assertIn("link_status", fields)
+
+
+class TestDecodeAer(unittest.TestCase):
+    def setUp(self):
+        self.fields = ext_fields(make_rich_cfg(), 0x0001)
+
+    def test_error_status_names(self):
+        uncor = self.fields["uncorrectable_error_status"]
+        self.assertEqual(
+            uncor["errors"], ["Data Link Protocol Error", "Completion Timeout"]
+        )
+        cor = self.fields["correctable_error_status"]
+        self.assertEqual(cor["errors"], ["Bad TLP", "Advisory Non-Fatal Error"])
+
+    def test_mask_and_severity(self):
+        self.assertEqual(
+            self.fields["uncorrectable_error_mask"]["masked_errors"],
+            ["Poisoned TLP Received"],
+        )
+        self.assertEqual(
+            self.fields["uncorrectable_error_severity"]["fatal_errors"],
+            ["Completion Timeout"],
+        )
+
+    def test_capabilities_control_and_source_id(self):
+        adv = self.fields["advanced_error_capabilities_and_control"]
+        self.assertEqual(adv["first_error_pointer"], 4)
+        self.assertTrue(adv["ecrc_generation_capable"])
+        self.assertTrue(adv["ecrc_check_enable"])
+        src = self.fields["error_source_identification"]
+        self.assertEqual(src["correctable_error_source_id"], 0x0300)
+        self.assertEqual(src["fatal_nonfatal_error_source_id"], 0x0500)
+        self.assertEqual(self.fields["header_log"][0], "0xDEADBEEF")
+        root = self.fields["root_error_status"]
+        self.assertIn("ERR_COR Received", root["flags"])
+        self.assertEqual(root["advanced_error_interrupt_message_number"], 3)
+
+
+class TestDecodeAcs(unittest.TestCase):
+    def test_capability_and_control(self):
+        fields = ext_fields(make_rich_cfg(), 0x000D)
+        self.assertTrue(fields["acs_capability"]["source_validation_supported"])
+        self.assertTrue(fields["acs_capability"]["direct_translated_p2p_supported"])
+        ctl = fields["acs_control"]
+        self.assertTrue(ctl["source_validation_enable"])
+        self.assertTrue(ctl["upstream_forwarding_enable"])
+        self.assertFalse(ctl["translation_blocking_enable"])
+        self.assertEqual(fields["acs_egress_control_vector"][0], "0x00000003")
+
+
+class TestDecodeSriov(unittest.TestCase):
+    def test_vf_fields(self):
+        fields = ext_fields(make_rich_cfg(), 0x0010)
+        self.assertEqual(fields["initial_vfs"], 8)
+        self.assertEqual(fields["total_vfs"], 64)
+        self.assertEqual(fields["num_vfs"], 4)
+        self.assertEqual(fields["first_vf_offset"], 256)
+        self.assertEqual(fields["vf_stride"], 2)
+        self.assertEqual(fields["vf_device_id"], 0x1235)
+        self.assertTrue(fields["sriov_control"]["vf_enable"])
+        self.assertTrue(fields["sriov_control"]["vf_memory_space_enable"])
+        self.assertFalse(fields["sriov_control"]["vf_migration_enable"])
+
+    def test_page_sizes(self):
+        fields = ext_fields(make_rich_cfg(), 0x0010)
+        self.assertEqual(fields["supported_page_sizes"]["page_sizes"], ["4 KiB", "2 MiB"])
+        self.assertEqual(fields["supported_page_sizes"]["page_sizes_bytes"], [4096, 2097152])
+        self.assertEqual(fields["system_page_size"]["page_size"], "2 MiB")
+        self.assertEqual(fields["vf_bars"][0]["kind"], "Mem64 Prefetch")
+
+
+class TestDecodeResizableBar(unittest.TestCase):
+    def test_two_bars(self):
+        fields = ext_fields(make_rich_cfg(), 0x0015)
+        self.assertEqual(fields["number_of_resizable_bars"], 2)
+        bar0, bar1 = fields["bars"]
+        self.assertEqual(bar0["bar_index"], 0)
+        self.assertEqual(bar0["supported_sizes"], ["1 MiB", "2 MiB", "256 MiB"])
+        self.assertEqual(bar0["current_size"], "256 MiB")
+        self.assertEqual(bar0["current_size_bytes"], 256 << 20)
+        self.assertEqual(bar1["bar_index"], 2)
+        self.assertEqual(bar1["supported_sizes"], ["1 MiB", "4 MiB"])
+        self.assertEqual(bar1["current_size"], "4 MiB")
+
+
+class TestDecodeSecondaryPcie(unittest.TestCase):
+    def test_link_control_3_and_lane_errors(self):
+        fields = ext_fields(make_rich_cfg(), 0x0019)
+        lc3 = fields["link_control_3"]
+        self.assertTrue(lc3["perform_equalization"])
+        self.assertTrue(lc3["link_equalization_request_interrupt_enable"])
+        self.assertEqual(fields["lane_error_status"]["lanes_with_errors"], [3, 5])
+
+    def test_equalization_control_bounded_by_link_width(self):
+        fields = ext_fields(make_rich_cfg(), 0x0019)
+        lanes = fields["equalization_control"]
+        self.assertEqual(len(lanes), 8)  # negotiated width x8
+        self.assertEqual(lanes[3]["downstream_port_transmitter_preset"], 3)
+        self.assertEqual(lanes[3]["downstream_port_receiver_preset_hint"], 1)
+        self.assertEqual(lanes[3]["upstream_port_transmitter_preset"], 2)
+        self.assertEqual(lanes[3]["upstream_port_receiver_preset_hint"], 3)
+
+
+class TestDecodeDpc(unittest.TestCase):
+    def test_capability_control_status(self):
+        fields = ext_fields(make_rich_cfg(), 0x001D)
+        cap = fields["dpc_capability"]
+        self.assertEqual(cap["interrupt_message_number"], 9)
+        self.assertEqual(cap["rp_pio_log_size_dw"], 4)
+        self.assertTrue(cap["software_triggering_supported"])
+        ctl = fields["dpc_control"]
+        self.assertTrue(ctl["dpc_trigger_enable_nonfatal"])
+        self.assertTrue(ctl["dpc_trigger_enable_fatal"])
+        status = fields["dpc_status"]
+        self.assertEqual(status["trigger_reason_name"], "Uncorrectable Fatal Error")
+        self.assertTrue(status["dpc_trigger_status"])
+        self.assertEqual(fields["dpc_error_source_id"], 0x0300)
+        self.assertEqual(fields["rp_pio_status"]["value"], 1 << 4)
+
+    def test_ext_cap_name_is_dpc_not_dvsec(self):
+        self.assertIn("Downstream Port Containment", sp.PCIE_EXT_CAP_NAMES[0x001D])
+        self.assertIn("DVSEC", sp.PCIE_EXT_CAP_NAMES[0x0023])
+
+
+class TestDecodeL1ss(unittest.TestCase):
+    def test_capabilities_and_controls(self):
+        fields = ext_fields(make_rich_cfg(), 0x001E)
+        cap = fields["l1_pm_substates_capabilities"]
+        self.assertTrue(cap["aspm_l12_supported"])
+        self.assertTrue(cap["pci_pm_l11_supported"])
+        self.assertEqual(cap["port_common_mode_restore_time_us"], 20)
+        self.assertEqual(cap["port_t_power_on_value"], 10)
+        self.assertEqual(cap["port_t_power_on_scale"], 1)
+        self.assertEqual(cap["port_t_power_on_us"], 20)
+        ctl1 = fields["l1_pm_substates_control_1"]
+        self.assertTrue(ctl1["aspm_l12_enable"])
+        self.assertTrue(ctl1["aspm_l11_enable"])
+        self.assertFalse(ctl1["pci_pm_l12_enable"])
+        self.assertEqual(ctl1["l12_threshold_value"], 5)
+        ctl2 = fields["l1_pm_substates_control_2"]
+        self.assertEqual(ctl2["t_power_on_value"], 10)
+        self.assertEqual(ctl2["t_power_on_scale"], 1)
+        self.assertEqual(ctl2["t_power_on_us"], 20)
+
+
+class TestDecodeConfigJson(unittest.TestCase):
+    def test_decode_config_schema(self):
+        decoded = sp.decode_config(make_rich_cfg(), "03:00.0")
+        self.assertEqual(decoded["device"]["bdf"], "0000:03:00.0")
+        self.assertEqual(decoded["device"]["vendor_id"], 0x8086)
+        self.assertEqual(decoded["device"]["class_code"], "0x010802")
+        self.assertEqual(decoded["header"]["bars"][0]["index"], 0)
+        pcie = next(c for c in decoded["capabilities"] if c["id"] == 0x10)
+        self.assertEqual(pcie["offset"], 0x50)
+        self.assertEqual(pcie["fields"]["link_status"]["negotiated_link_width"], 8)
+        ext_ids = [c["id"] for c in decoded["extended_capabilities"]]
+        self.assertEqual(ext_ids, [0x0001, 0x000D, 0x0010, 0x0015, 0x0019, 0x001D, 0x001E])
+
+    def test_json_round_trip(self):
+        text = json.dumps(sp.decode_config(make_rich_cfg(), "03:00.0"))
+        parsed = json.loads(text)
+        aer = next(c for c in parsed["extended_capabilities"] if c["id"] == 0x0001)
+        self.assertEqual(
+            aer["fields"]["error_source_identification"]["correctable_error_source_id"],
+            0x0300,
+        )
+        rebar = next(c for c in parsed["extended_capabilities"] if c["id"] == 0x0015)
+        self.assertEqual(rebar["fields"]["bars"][0]["current_size"], "256 MiB")
+
+    def test_truncated_extended_cap_does_not_crash(self):
+        cfg = bytearray(make_cfg())
+        # AER header claims a next cap far beyond the buffer; cfg ends at 0x110.
+        struct.pack_into("<I", cfg, 0x100, 0x0001 | (1 << 16) | (0x800 << 20))
+        struct.pack_into("<I", cfg, 0x104, 1 << 4)
+        decoded = sp.decode_config(bytes(cfg[:0x110]))
+        aer = decoded["extended_capabilities"][0]
+        self.assertEqual(
+            aer["fields"]["uncorrectable_error_status"]["errors"],
+            ["Data Link Protocol Error"],
+        )
+        self.assertNotIn("error_source_identification", aer["fields"])
+
+
+class TestJsonCli(unittest.TestCase):
+    def run_main_capture(self, argv):
+        out = io.StringIO()
+        with patch.object(sp.sys, "argv", ["simplePCI.py"] + argv), contextlib.redirect_stdout(
+            out
+        ), contextlib.redirect_stderr(io.StringIO()):
+            code = sp.main()
+        return code, out.getvalue()
+
+    def test_json_output_parses(self):
+        with patch.object(sp, "read_config", return_value=make_rich_cfg()):
+            code, text = self.run_main_capture(["-s", "03:00.0", "--json"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(text)
+        self.assertEqual(parsed["device"]["vendor_id"], 0x8086)
+        self.assertEqual(parsed["device"]["bdf"], "0000:03:00.0")
+        sriov = next(c for c in parsed["extended_capabilities"] if c["id"] == 0x0010)
+        self.assertEqual(sriov["fields"]["total_vfs"], 64)
+
+    def test_json_with_verbose_still_json(self):
+        with patch.object(sp, "read_config", return_value=make_rich_cfg()):
+            code, text = self.run_main_capture(["-s", "03:00.0", "-v", "--json"])
+        self.assertEqual(code, 0)
+        json.loads(text)  # must not raise
+
+    def test_json_rejected_with_write_and_reset(self):
+        for argv in (
+            ["-s", "03:00.0", "--json", "--flr"],
+            ["-s", "03:00.0", "--json", "--hot-reset"],
+            ["-s", "03:00.0", "--json", "--link-disable"],
+            ["-s", "03:00.0", "--json", "-w", "0x04", "0x7"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                self.run_main_capture(argv)
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_text_dump_shows_decoded_fields(self):
+        with patch.object(sp, "read_config", return_value=make_rich_cfg()):
+            code, text = self.run_main_capture(["-s", "03:00.0", "-v"])
+        self.assertEqual(code, 0)
+        self.assertIn("Max link speed: 4 (16.0 GT/s (Gen4))", text)
+        self.assertIn("Data Link Protocol Error", text)
+        self.assertIn("Total VFs: 64", text)
+        self.assertIn("Current size: 256 MiB", text)
+        self.assertIn("Lane error status", text)
+        self.assertIn("Downstream Port Containment (DPC)", text)
 
 
 if __name__ == "__main__":

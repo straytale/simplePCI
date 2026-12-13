@@ -3,14 +3,19 @@
 
 透過 Linux sysfs (/sys/bus/pci/devices/<BDF>/config) 讀取 PCI/PCIe
 Configuration Space，印出 Type 0 / Type 1 Header 與標準 / Extended
-Capabilities List，並提供 Link Disable、Hot Reset (Secondary Bus Reset)
-與 Function Level Reset (FLR) 等操作。零相依，僅使用 Python 標準庫。
+Capabilities List，並逐項解碼 PCIe Capability 與常用 Extended
+Capabilities（AER、ACS、SR-IOV、Resizable BAR、Secondary PCIe、DPC、
+L1 PM Substates）的關鍵欄位；解碼結果可輸出為人類可讀文字或
+``--json`` 結構化 JSON。另提供 Link Disable、Hot Reset (Secondary
+Bus Reset) 與 Function Level Reset (FLR) 等操作。零相依，僅使用
+Python 標準庫。
 
 暫存器 offset 與 bit 定義依 PCI Local Bus Specification 與
 PCI Express Base Specification。
 """
 
 import argparse
+import json
 import os
 import re
 import struct
@@ -39,9 +44,21 @@ PCIE_LINK_CTL_OFF = 0x10  # Link Control Register (16-bit)
 PCIE_LINK_STATUS_OFF = 0x12  # Link Status Register (16-bit)
 PCIE_LINK_CTL_DISABLE = 1 << 4  # Link Control bit 4: Link Disable
 PCIE_LINK_STATUS_DLL_ACTIVE = 1 << 13  # Link Status bit 13: Data Link Layer Link Active
+PCIE_DEV_CTL_OFF = 0x08  # Device Control Register (16-bit)
+PCIE_DEV_STATUS_OFF = 0x0A  # Device Status Register (16-bit)
+PCIE_SLOT_CAP_OFF = 0x14  # Slot Capabilities Register (only if Slot Implemented)
+PCIE_SLOT_CTL_OFF = 0x18  # Slot Control Register (16-bit)
+PCIE_SLOT_STATUS_OFF = 0x1A  # Slot Status Register (16-bit)
+PCIE_ROOT_CTL_OFF = 0x1C  # Root Control Register (16-bit, Root Ports only)
+PCIE_ROOT_CAP_OFF = 0x1E  # Root Capabilities Register (16-bit, Root Ports only)
+PCIE_ROOT_STATUS_OFF = 0x20  # Root Status Register (Root Ports only)
 PCIE_DEV_CAP2_OFF = 0x24  # Device Capabilities 2 Register (FLR bit is NOT here)
 PCIE_DEV_CTL2_OFF = 0x28  # Device Control 2 Register (16-bit)
 PCIE_DEV_CTL2_FLR = 1 << 15  # Device Control 2 bit 15: Initiate FLR
+PCIE_LINK_CAP2_OFF = 0x2C  # Link Capabilities 2 Register (Capability Version >= 2)
+PCIE_LINK_CTL2_OFF = 0x30  # Link Control 2 Register (16-bit)
+PCIE_LINK_STATUS2_OFF = 0x32  # Link Status 2 Register (16-bit)
+PCIE_SLOT_CAP2_OFF = 0x34  # Slot Capabilities 2 Register
 PCIE_PORT_ROOT = 0x4  # Device/Port Type: Root Port
 PCIE_PORT_DOWNSTREAM = 0x6  # Device/Port Type: Downstream Port of Switch
 
@@ -106,12 +123,23 @@ PCIE_EXT_CAP_NAMES = {
     0x001A: "Protocol Multiplexing (PMUX)",
     0x001B: "Process Address Space ID (PASID)",
     0x001C: "LN Requester (LNR)",
-    0x001D: "Designated Vendor-Specific Extended Capability (DVSEC)",
+    0x001D: "Downstream Port Containment (DPC)",
     0x001E: "L1 PM Substates",
     0x001F: "Precision Time Measurement (PTM)",
     0x0020: "M-PCIe",
     0x0021: "FRS Queueing",
     0x0022: "Readiness Time Reporting",
+    0x0023: "Designated Vendor-Specific Extended Capability (DVSEC)",
+    0x0024: "VF Resizable BAR",
+    0x0025: "Data Link Feature",
+    0x0026: "Physical Layer 16.0 GT/s",
+    0x0027: "Lane Margining at the Receiver",
+    0x0028: "Hierarchy ID",
+    0x0029: "Native PCIe Enclosure Management (NPEM)",
+    0x002A: "Physical Layer 32.0 GT/s",
+    0x002B: "Alternate Protocol",
+    0x002C: "System Firmware Intermediary (SFI)",
+    0x002D: "Shadow Functions",
     0x002E: "Data Object Exchange (DOE)",
     0x0030: "Integrity and Data Encryption (IDE)",
 }
@@ -318,6 +346,1019 @@ def find_pcie_cap_from_cfg(cfg: bytes) -> Optional[int]:
 def find_pcie_cap(bdf: str) -> Optional[int]:
     cfg = read_config(bdf, PCI_CONFIG_SIZE_STD)
     return find_pcie_cap_from_cfg(cfg)
+
+
+# ---------------- decode helpers ----------------
+# Decoding is pure: config bytes in, plain dicts out. Text output and
+# --json both render the same decoded structure, so the two can never
+# disagree about a field value. Every read is bounds-checked; a
+# truncated capability yields the fields that fit and omits the rest.
+def _u8(cfg: bytes, offset: int) -> Optional[int]:
+    if 0 <= offset < len(cfg):
+        return cfg[offset]
+    return None
+
+
+def _u16(cfg: bytes, offset: int) -> Optional[int]:
+    if 0 <= offset and offset + 2 <= len(cfg):
+        return struct.unpack_from("<H", cfg, offset)[0]
+    return None
+
+
+def _u32(cfg: bytes, offset: int) -> Optional[int]:
+    if 0 <= offset and offset + 4 <= len(cfg):
+        return struct.unpack_from("<I", cfg, offset)[0]
+    return None
+
+
+def _cap_u16(cfg: bytes, cap_offset: int, rel: int, cap_end: int) -> Optional[int]:
+    """Read a 16-bit register at cap_offset+rel, bounded by cap_end."""
+    if cap_offset + rel + 2 <= cap_end:
+        return _u16(cfg, cap_offset + rel)
+    return None
+
+
+def _cap_u32(cfg: bytes, cap_offset: int, rel: int, cap_end: int) -> Optional[int]:
+    """Read a 32-bit register at cap_offset+rel, bounded by cap_end."""
+    if cap_offset + rel + 4 <= cap_end:
+        return _u32(cfg, cap_offset + rel)
+    return None
+
+
+def _bit(value: int, bit: int) -> bool:
+    return bool(value & (1 << bit))
+
+
+def _bits(value: int, hi: int, lo: int) -> int:
+    return (value >> lo) & ((1 << (hi - lo + 1)) - 1)
+
+
+def _reg(value: int, width: int = 4, **fields) -> dict:
+    """Decoded-register dict: raw value plus named subfields."""
+    reg = {"value": value, "value_hex": f"0x{value:0{width * 2}X}"}
+    reg.update(fields)
+    return reg
+
+
+def _format_size(nbytes: int) -> str:
+    for unit, thresh in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if nbytes >= thresh and nbytes % thresh == 0:
+            return f"{nbytes // thresh} {unit}"
+    return f"{nbytes} B"
+
+
+LINK_SPEED_NAMES = {
+    0: "Reserved",
+    1: "2.5 GT/s (Gen1)",
+    2: "5.0 GT/s (Gen2)",
+    3: "8.0 GT/s (Gen3)",
+    4: "16.0 GT/s (Gen4)",
+    5: "32.0 GT/s (Gen5)",
+    6: "64.0 GT/s (Gen6)",
+}
+
+
+def link_speed_name(encoding: int) -> str:
+    return LINK_SPEED_NAMES.get(encoding, f"Unknown ({encoding})")
+
+
+def _payload_bytes(encoding: int) -> int:
+    """Max_Payload_Size / Max_Read_Request_Size encoding: 128 << n bytes."""
+    return 128 << encoding
+
+
+ASPM_NAMES = {0: "None", 1: "L0s", 2: "L1", 3: "L0s and L1"}
+L0S_EXIT_LATENCY_NAMES = {
+    0: "<64 ns", 1: "64-128 ns", 2: "128-256 ns", 3: "256-512 ns",
+    4: "512 ns-1 µs", 5: "1-2 µs", 6: "2-4 µs", 7: ">4 µs",
+}
+L1_EXIT_LATENCY_NAMES = {
+    0: "<1 µs", 1: "1-2 µs", 2: "2-4 µs", 3: "4-8 µs",
+    4: "8-16 µs", 5: "16-32 µs", 6: "32-64 µs", 7: ">64 µs",
+}
+PCIE_PORT_TYPE_NAMES = {
+    0x0: "PCIe Endpoint",
+    0x1: "Legacy PCIe Endpoint",
+    0x4: "Root Port",
+    0x5: "Upstream Port of PCIe Switch",
+    0x6: "Downstream Port of PCIe Switch",
+    0x7: "PCIe-to-PCI/PCI-X Bridge",
+    0x8: "PCI/PCI-X-to-PCIe Bridge",
+    0x9: "Root Complex Integrated Endpoint",
+    0xA: "Root Complex Event Collector",
+}
+
+
+# ---------------- PCI Express Capability decode ----------------
+def decode_pcie_cap(cfg: bytes, offset: int, cap_end: int) -> dict:
+    """Decode PCI Express Capability registers (PCIe Base Spec 7.5.3).
+
+    Slot registers appear only when Slot Implemented is set, Root
+    registers only on Root Ports, and the Version 2 register block
+    (Device Capabilities 2 onward) only when Capability Version >= 2.
+    """
+    fields = {}
+
+    cap_reg = _cap_u16(cfg, offset, PCIE_CAP_REG_OFF, cap_end)
+    version = 0
+    port_type = 0
+    slot_implemented = False
+    if cap_reg is not None:
+        version = _bits(cap_reg, 3, 0)
+        port_type = _bits(cap_reg, 7, 4)
+        slot_implemented = _bit(cap_reg, 8)
+        fields["pcie_capabilities"] = _reg(
+            cap_reg, 2,
+            capability_version=version,
+            device_port_type=port_type,
+            device_port_type_name=PCIE_PORT_TYPE_NAMES.get(
+                port_type, f"Unknown ({port_type})"
+            ),
+            slot_implemented=slot_implemented,
+            interrupt_message_number=_bits(cap_reg, 13, 9),
+        )
+
+    devcap = _cap_u32(cfg, offset, PCIE_DEV_CAP_OFF, cap_end)
+    if devcap is not None:
+        mps = _bits(devcap, 2, 0)
+        fields["device_capabilities"] = _reg(
+            devcap, 4,
+            max_payload_size_supported=mps,
+            max_payload_size_supported_bytes=_payload_bytes(mps),
+            phantom_functions_supported=_bits(devcap, 4, 3),
+            extended_tag_field_supported=_bit(devcap, 5),
+            endpoint_l0s_acceptable_latency=_bits(devcap, 8, 6),
+            endpoint_l1_acceptable_latency=_bits(devcap, 11, 9),
+            role_based_error_reporting=_bit(devcap, 15),
+            captured_slot_power_limit_value=_bits(devcap, 25, 18),
+            captured_slot_power_limit_scale=_bits(devcap, 27, 26),
+            function_level_reset_capability=_bit(devcap, 28),
+        )
+
+    devctl = _cap_u16(cfg, offset, PCIE_DEV_CTL_OFF, cap_end)
+    if devctl is not None:
+        mps = _bits(devctl, 7, 5)
+        mrrs = _bits(devctl, 14, 12)
+        fields["device_control"] = _reg(
+            devctl, 2,
+            correctable_error_reporting_enable=_bit(devctl, 0),
+            non_fatal_error_reporting_enable=_bit(devctl, 1),
+            fatal_error_reporting_enable=_bit(devctl, 2),
+            unsupported_request_reporting_enable=_bit(devctl, 3),
+            enable_relaxed_ordering=_bit(devctl, 4),
+            max_payload_size=mps,
+            max_payload_size_bytes=_payload_bytes(mps),
+            extended_tag_field_enable=_bit(devctl, 8),
+            phantom_functions_enable=_bit(devctl, 9),
+            aux_power_pm_enable=_bit(devctl, 10),
+            enable_no_snoop=_bit(devctl, 11),
+            max_read_request_size=mrrs,
+            max_read_request_size_bytes=_payload_bytes(mrrs),
+            # Bit 15 is Bridge Configuration Retry Enable on bridges and
+            # Initiate FLR on functions that predate Device Control 2.
+            bridge_configuration_retry_or_initiate_flr=_bit(devctl, 15),
+        )
+
+    devstatus = _cap_u16(cfg, offset, PCIE_DEV_STATUS_OFF, cap_end)
+    if devstatus is not None:
+        fields["device_status"] = _reg(
+            devstatus, 2,
+            correctable_error_detected=_bit(devstatus, 0),
+            non_fatal_error_detected=_bit(devstatus, 1),
+            fatal_error_detected=_bit(devstatus, 2),
+            unsupported_request_detected=_bit(devstatus, 3),
+            aux_power_detected=_bit(devstatus, 4),
+            transactions_pending=_bit(devstatus, 5),
+        )
+
+    linkcap = _cap_u32(cfg, offset, PCIE_LINK_CAP_OFF, cap_end)
+    if linkcap is not None:
+        speed = _bits(linkcap, 3, 0)
+        aspm = _bits(linkcap, 11, 10)
+        l0s_lat = _bits(linkcap, 14, 12)
+        l1_lat = _bits(linkcap, 17, 15)
+        fields["link_capabilities"] = _reg(
+            linkcap, 4,
+            max_link_speed=speed,
+            max_link_speed_name=link_speed_name(speed),
+            maximum_link_width=_bits(linkcap, 9, 4),
+            aspm_support=aspm,
+            aspm_support_name=ASPM_NAMES[aspm],
+            l0s_exit_latency=l0s_lat,
+            l0s_exit_latency_name=L0S_EXIT_LATENCY_NAMES[l0s_lat],
+            l1_exit_latency=l1_lat,
+            l1_exit_latency_name=L1_EXIT_LATENCY_NAMES[l1_lat],
+            clock_power_management=_bit(linkcap, 18),
+            surprise_down_error_reporting_capable=_bit(linkcap, 19),
+            data_link_layer_link_active_reporting_capable=_bit(linkcap, 20),
+            link_bandwidth_notification_capability=_bit(linkcap, 21),
+            aspm_optionality_compliance=_bit(linkcap, 22),
+            port_number=_bits(linkcap, 31, 24),
+        )
+
+    linkctl = _cap_u16(cfg, offset, PCIE_LINK_CTL_OFF, cap_end)
+    if linkctl is not None:
+        aspm_ctl = _bits(linkctl, 1, 0)
+        fields["link_control"] = _reg(
+            linkctl, 2,
+            aspm_control=aspm_ctl,
+            aspm_control_name=ASPM_NAMES[aspm_ctl],
+            read_completion_boundary=_bit(linkctl, 3),
+            link_disable=_bit(linkctl, 4),
+            retrain_link=_bit(linkctl, 5),
+            common_clock_configuration=_bit(linkctl, 6),
+            extended_synch=_bit(linkctl, 7),
+            enable_clock_power_management=_bit(linkctl, 8),
+            hardware_autonomous_width_disable=_bit(linkctl, 9),
+            link_bandwidth_management_interrupt_enable=_bit(linkctl, 10),
+            link_autonomous_bandwidth_interrupt_enable=_bit(linkctl, 11),
+        )
+
+    linkstatus = _cap_u16(cfg, offset, PCIE_LINK_STATUS_OFF, cap_end)
+    if linkstatus is not None:
+        speed = _bits(linkstatus, 3, 0)
+        fields["link_status"] = _reg(
+            linkstatus, 2,
+            current_link_speed=speed,
+            current_link_speed_name=link_speed_name(speed),
+            negotiated_link_width=_bits(linkstatus, 9, 4),
+            link_training=_bit(linkstatus, 11),
+            slot_clock_configuration=_bit(linkstatus, 12),
+            data_link_layer_link_active=_bit(linkstatus, 13),
+            link_bandwidth_management_status=_bit(linkstatus, 14),
+            link_autonomous_bandwidth_status=_bit(linkstatus, 15),
+        )
+
+    if slot_implemented:
+        slotcap = _cap_u32(cfg, offset, PCIE_SLOT_CAP_OFF, cap_end)
+        if slotcap is not None:
+            fields["slot_capabilities"] = _reg(
+                slotcap, 4,
+                attention_button_present=_bit(slotcap, 0),
+                power_controller_present=_bit(slotcap, 1),
+                mrl_sensor_present=_bit(slotcap, 2),
+                attention_indicator_present=_bit(slotcap, 3),
+                power_indicator_present=_bit(slotcap, 4),
+                hot_plug_surprise=_bit(slotcap, 5),
+                hot_plug_capable=_bit(slotcap, 6),
+                slot_power_limit_value=_bits(slotcap, 14, 7),
+                slot_power_limit_scale=_bits(slotcap, 16, 15),
+                electromechanical_interlock_present=_bit(slotcap, 17),
+                no_command_completed_support=_bit(slotcap, 18),
+                physical_slot_number=_bits(slotcap, 31, 19),
+            )
+        slotctl = _cap_u16(cfg, offset, PCIE_SLOT_CTL_OFF, cap_end)
+        if slotctl is not None:
+            fields["slot_control"] = _reg(
+                slotctl, 2,
+                attention_button_pressed_enable=_bit(slotctl, 0),
+                power_fault_detected_enable=_bit(slotctl, 1),
+                mrl_sensor_changed_enable=_bit(slotctl, 2),
+                presence_detect_changed_enable=_bit(slotctl, 3),
+                command_completed_interrupt_enable=_bit(slotctl, 4),
+                hot_plug_interrupt_enable=_bit(slotctl, 5),
+                attention_indicator_control=_bits(slotctl, 7, 6),
+                power_indicator_control=_bits(slotctl, 9, 8),
+                power_controller_control=_bit(slotctl, 10),
+                electromechanical_interlock_control=_bit(slotctl, 11),
+                data_link_layer_state_changed_enable=_bit(slotctl, 12),
+                auto_slot_power_limit_disable=_bit(slotctl, 13),
+                in_band_pd_disable=_bit(slotctl, 14),
+            )
+        slotstatus = _cap_u16(cfg, offset, PCIE_SLOT_STATUS_OFF, cap_end)
+        if slotstatus is not None:
+            fields["slot_status"] = _reg(
+                slotstatus, 2,
+                attention_button_pressed=_bit(slotstatus, 0),
+                power_fault_detected=_bit(slotstatus, 1),
+                mrl_sensor_changed=_bit(slotstatus, 2),
+                presence_detect_changed=_bit(slotstatus, 3),
+                command_completed=_bit(slotstatus, 4),
+                mrl_sensor_state=_bit(slotstatus, 5),
+                presence_detect_state=_bit(slotstatus, 6),
+                electromechanical_interlock_status=_bit(slotstatus, 7),
+                data_link_layer_state_changed=_bit(slotstatus, 8),
+            )
+
+    if port_type == PCIE_PORT_ROOT:
+        rootctl = _cap_u16(cfg, offset, PCIE_ROOT_CTL_OFF, cap_end)
+        if rootctl is not None:
+            fields["root_control"] = _reg(
+                rootctl, 2,
+                system_error_on_correctable_error_enable=_bit(rootctl, 0),
+                system_error_on_non_fatal_error_enable=_bit(rootctl, 1),
+                system_error_on_fatal_error_enable=_bit(rootctl, 2),
+                pme_interrupt_enable=_bit(rootctl, 3),
+                crs_software_visibility_enable=_bit(rootctl, 4),
+            )
+        rootcap = _cap_u16(cfg, offset, PCIE_ROOT_CAP_OFF, cap_end)
+        if rootcap is not None:
+            fields["root_capabilities"] = _reg(
+                rootcap, 2,
+                crs_software_visibility=_bit(rootcap, 0),
+            )
+        rootstatus = _cap_u32(cfg, offset, PCIE_ROOT_STATUS_OFF, cap_end)
+        if rootstatus is not None:
+            req_id = _bits(rootstatus, 15, 0)
+            fields["root_status"] = _reg(
+                rootstatus, 4,
+                pme_requester_id=req_id,
+                pme_requester_id_hex=f"0x{req_id:04X}",
+                pme_status=_bit(rootstatus, 16),
+                pme_pending=_bit(rootstatus, 17),
+            )
+
+    if version >= 2:
+        devcap2 = _cap_u32(cfg, offset, PCIE_DEV_CAP2_OFF, cap_end)
+        if devcap2 is not None:
+            fields["device_capabilities_2"] = _reg(
+                devcap2, 4,
+                completion_timeout_ranges_supported=_bits(devcap2, 3, 0),
+                completion_timeout_disable_supported=_bit(devcap2, 4),
+                ari_forwarding_supported=_bit(devcap2, 5),
+                atomicop_routing_supported=_bit(devcap2, 6),
+                atomicop_32bit_completer_supported=_bit(devcap2, 7),
+                atomicop_64bit_completer_supported=_bit(devcap2, 8),
+                atomicop_128bit_cas_completer_supported=_bit(devcap2, 9),
+                no_ro_enabled_pr_pr_passing=_bit(devcap2, 10),
+                ltr_mechanism_supported=_bit(devcap2, 11),
+                tph_completer_supported=_bits(devcap2, 13, 12),
+                ln_system_cls=_bits(devcap2, 17, 16),
+                ten_bit_tag_completer_supported=_bits(devcap2, 19, 18),
+                ten_bit_tag_requester_supported=_bits(devcap2, 21, 20),
+                obff_supported=_bits(devcap2, 23, 22),
+                extended_fmt_field_supported=_bit(devcap2, 24),
+                end_end_tlp_prefix_supported=_bit(devcap2, 25),
+                max_end_end_tlp_prefixes=_bits(devcap2, 27, 26),
+                emergency_power_reduction_supported=_bit(devcap2, 28),
+                emergency_power_reduction_init_required=_bit(devcap2, 29),
+            )
+        devctl2 = _cap_u16(cfg, offset, PCIE_DEV_CTL2_OFF, cap_end)
+        if devctl2 is not None:
+            fields["device_control_2"] = _reg(
+                devctl2, 2,
+                completion_timeout_value=_bits(devctl2, 3, 0),
+                completion_timeout_disable=_bit(devctl2, 4),
+                ari_forwarding_enable=_bit(devctl2, 5),
+                atomicop_requester_enable=_bit(devctl2, 6),
+                atomicop_egress_blocking=_bit(devctl2, 7),
+                ido_request_enable=_bit(devctl2, 8),
+                ido_completion_enable=_bit(devctl2, 9),
+                ltr_mechanism_enable=_bit(devctl2, 10),
+                obff_enable=_bits(devctl2, 13, 11),
+                end_end_tlp_prefix_blocking=_bit(devctl2, 14),
+                initiate_flr=_bit(devctl2, 15),
+            )
+        linkcap2 = _cap_u32(cfg, offset, PCIE_LINK_CAP2_OFF, cap_end)
+        if linkcap2 is not None:
+            fields["link_capabilities_2"] = _reg(
+                linkcap2, 4,
+                supported_link_speeds=[
+                    link_speed_name(enc) for enc in range(1, 8) if _bit(linkcap2, enc)
+                ],
+                crosslink_supported=_bit(linkcap2, 8),
+                lower_skp_os_generation_supported_speeds=[
+                    link_speed_name(enc)
+                    for enc in range(1, 8)
+                    if _bit(linkcap2, 15 + enc)
+                ],
+                lower_skp_os_reception_supported_speeds=[
+                    link_speed_name(enc)
+                    for enc in range(1, 8)
+                    if _bit(linkcap2, 22 + enc)
+                ],
+            )
+        linkctl2 = _cap_u16(cfg, offset, PCIE_LINK_CTL2_OFF, cap_end)
+        if linkctl2 is not None:
+            target = _bits(linkctl2, 3, 0)
+            fields["link_control_2"] = _reg(
+                linkctl2, 2,
+                target_link_speed=target,
+                target_link_speed_name=link_speed_name(target),
+                enter_compliance=_bit(linkctl2, 4),
+                hardware_autonomous_speed_disable=_bit(linkctl2, 5),
+                selectable_de_emphasis=_bit(linkctl2, 6),
+                transmit_margin=_bits(linkctl2, 9, 7),
+                enter_modified_compliance=_bit(linkctl2, 10),
+                compliance_sos=_bit(linkctl2, 11),
+                compliance_preset_de_emphasis=_bits(linkctl2, 15, 12),
+            )
+        linkstatus2 = _cap_u16(cfg, offset, PCIE_LINK_STATUS2_OFF, cap_end)
+        if linkstatus2 is not None:
+            fields["link_status_2"] = _reg(
+                linkstatus2, 2,
+                current_de_emphasis_level=_bit(linkstatus2, 0),
+                equalization_8gts_complete=_bit(linkstatus2, 1),
+                equalization_8gts_phase_1_successful=_bit(linkstatus2, 2),
+                equalization_8gts_phase_2_successful=_bit(linkstatus2, 3),
+                equalization_8gts_phase_3_successful=_bit(linkstatus2, 4),
+                link_equalization_request_8gts=_bit(linkstatus2, 5),
+                equalization_16gts_complete=_bit(linkstatus2, 6),
+                equalization_16gts_phase_1_successful=_bit(linkstatus2, 7),
+                equalization_16gts_phase_2_successful=_bit(linkstatus2, 8),
+                equalization_16gts_phase_3_successful=_bit(linkstatus2, 9),
+                link_equalization_request_16gts=_bit(linkstatus2, 10),
+            )
+        if slot_implemented:
+            slotcap2 = _cap_u32(cfg, offset, PCIE_SLOT_CAP2_OFF, cap_end)
+            if slotcap2 is not None:
+                fields["slot_capabilities_2"] = _reg(
+                    slotcap2, 4,
+                    in_band_pd_disable_supported=_bit(slotcap2, 0),
+                )
+    return fields
+
+
+# ---------------- Extended Capability decoders ----------------
+# Each decoder takes (cfg, offset, cap_end, ctx) and returns a fields
+# dict. ctx carries cross-capability facts (currently the link width,
+# used to bound per-lane registers). Register offsets are relative to
+# the capability start and follow the PCIe Base Specification layout
+# for each Extended Capability.
+AER_UNCORRECTABLE_ERROR_BITS = {
+    4: "Data Link Protocol Error",
+    5: "Surprise Down Error",
+    12: "Poisoned TLP Received",
+    13: "Flow Control Protocol Error",
+    14: "Completion Timeout",
+    15: "Completer Abort",
+    16: "Unexpected Completion",
+    17: "Receiver Overflow",
+    18: "Malformed TLP",
+    19: "ECRC Error",
+    20: "Unsupported Request Error",
+    21: "ACS Violation",
+    22: "Uncorrectable Internal Error",
+    23: "MC Blocked TLP",
+    24: "AtomicOp Egress Blocked",
+    25: "TLP Prefix Blocked Error",
+    26: "Poisoned TLP Egress Blocked",
+}
+AER_CORRECTABLE_ERROR_BITS = {
+    0: "Receiver Error",
+    6: "Bad TLP",
+    7: "Bad DLLP",
+    8: "REPLAY_NUM Rollover",
+    12: "Replay Timer Timeout",
+    13: "Advisory Non-Fatal Error",
+    14: "Corrected Internal Error",
+    15: "Header Log Overflow",
+}
+AER_ROOT_STATUS_BITS = {
+    0: "ERR_COR Received",
+    1: "Multiple ERR_COR Received",
+    2: "ERR_FATAL/NONFATAL Received",
+    3: "Multiple ERR_FATAL/NONFATAL Received",
+    4: "First Uncorrectable Fatal",
+    5: "Non-Fatal Error Messages Received",
+    6: "Fatal Error Messages Received",
+}
+
+
+def _error_names(value: int, table: dict) -> list:
+    names = []
+    for bit in range(32):
+        if value & (1 << bit):
+            names.append(table.get(bit, f"Reserved bit {bit}"))
+    return names
+
+
+def decode_aer(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Advanced Error Reporting (0x0001)."""
+    fields = {}
+    uncor_status = _cap_u32(cfg, offset, 0x04, cap_end)
+    if uncor_status is not None:
+        fields["uncorrectable_error_status"] = _reg(
+            uncor_status, 4,
+            errors=_error_names(uncor_status, AER_UNCORRECTABLE_ERROR_BITS),
+        )
+    uncor_mask = _cap_u32(cfg, offset, 0x08, cap_end)
+    if uncor_mask is not None:
+        fields["uncorrectable_error_mask"] = _reg(
+            uncor_mask, 4,
+            masked_errors=_error_names(uncor_mask, AER_UNCORRECTABLE_ERROR_BITS),
+        )
+    uncor_severity = _cap_u32(cfg, offset, 0x0C, cap_end)
+    if uncor_severity is not None:
+        fields["uncorrectable_error_severity"] = _reg(
+            uncor_severity, 4,
+            fatal_errors=_error_names(uncor_severity, AER_UNCORRECTABLE_ERROR_BITS),
+        )
+    cor_status = _cap_u32(cfg, offset, 0x10, cap_end)
+    if cor_status is not None:
+        fields["correctable_error_status"] = _reg(
+            cor_status, 4,
+            errors=_error_names(cor_status, AER_CORRECTABLE_ERROR_BITS),
+        )
+    cor_mask = _cap_u32(cfg, offset, 0x14, cap_end)
+    if cor_mask is not None:
+        fields["correctable_error_mask"] = _reg(
+            cor_mask, 4,
+            masked_errors=_error_names(cor_mask, AER_CORRECTABLE_ERROR_BITS),
+        )
+    adv_ctl = _cap_u32(cfg, offset, 0x18, cap_end)
+    if adv_ctl is not None:
+        fields["advanced_error_capabilities_and_control"] = _reg(
+            adv_ctl, 4,
+            first_error_pointer=_bits(adv_ctl, 4, 0),
+            ecrc_generation_capable=_bit(adv_ctl, 5),
+            ecrc_generation_enable=_bit(adv_ctl, 6),
+            ecrc_check_capable=_bit(adv_ctl, 7),
+            ecrc_check_enable=_bit(adv_ctl, 8),
+            multiple_header_recording_capable=_bit(adv_ctl, 9),
+            multiple_header_recording_enable=_bit(adv_ctl, 10),
+            tlp_prefix_log_present=_bit(adv_ctl, 11),
+            completion_timeout_prefix_header_log_capable=_bit(adv_ctl, 12),
+        )
+    header_log = []
+    for i in range(4):
+        dword = _cap_u32(cfg, offset, 0x1C + i * 4, cap_end)
+        if dword is None:
+            break
+        header_log.append(f"0x{dword:08X}")
+    if header_log:
+        fields["header_log"] = header_log
+    root_cmd = _cap_u32(cfg, offset, 0x2C, cap_end)
+    if root_cmd is not None:
+        fields["root_error_command"] = _reg(
+            root_cmd, 4,
+            correctable_error_reporting_enable=_bit(root_cmd, 0),
+            non_fatal_error_reporting_enable=_bit(root_cmd, 1),
+            fatal_error_reporting_enable=_bit(root_cmd, 2),
+        )
+    root_status = _cap_u32(cfg, offset, 0x30, cap_end)
+    if root_status is not None:
+        fields["root_error_status"] = _reg(
+            root_status, 4,
+            flags=_error_names(root_status & 0x7F, AER_ROOT_STATUS_BITS),
+            advanced_error_interrupt_message_number=_bits(root_status, 31, 27),
+        )
+    err_src = _cap_u32(cfg, offset, 0x34, cap_end)
+    if err_src is not None:
+        cor_id = _bits(err_src, 15, 0)
+        fatal_id = _bits(err_src, 31, 16)
+        fields["error_source_identification"] = _reg(
+            err_src, 4,
+            correctable_error_source_id=cor_id,
+            correctable_error_source_id_hex=f"0x{cor_id:04X}",
+            fatal_nonfatal_error_source_id=fatal_id,
+            fatal_nonfatal_error_source_id_hex=f"0x{fatal_id:04X}",
+        )
+    if adv_ctl is not None and _bit(adv_ctl, 11):
+        prefix_log = []
+        for i in range(4):
+            dword = _cap_u32(cfg, offset, 0x38 + i * 4, cap_end)
+            if dword is None:
+                break
+            prefix_log.append(f"0x{dword:08X}")
+        if prefix_log:
+            fields["tlp_prefix_log"] = prefix_log
+    return fields
+
+
+ACS_BIT_NAMES = [
+    (0, "source_validation"),
+    (1, "translation_blocking"),
+    (2, "p2p_request_redirect"),
+    (3, "p2p_completion_redirect"),
+    (4, "upstream_forwarding"),
+    (5, "p2p_egress_control"),
+    (6, "direct_translated_p2p"),
+]
+
+
+def decode_acs(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Access Control Services (0x000D)."""
+    fields = {}
+    cap = _cap_u16(cfg, offset, 0x04, cap_end)
+    if cap is not None:
+        fields["acs_capability"] = _reg(
+            cap, 2,
+            **{f"{name}_supported": _bit(cap, bit) for bit, name in ACS_BIT_NAMES},
+        )
+    ctl = _cap_u16(cfg, offset, 0x06, cap_end)
+    if ctl is not None:
+        fields["acs_control"] = _reg(
+            ctl, 2,
+            **{f"{name}_enable": _bit(ctl, bit) for bit, name in ACS_BIT_NAMES},
+        )
+    if cap is not None and _bit(cap, 5):
+        # Egress Control Vector: up to 128 bits (4 dwords) at +0x08,
+        # present only when ACS P2P Egress Control is supported.
+        vector = []
+        for i in range(4):
+            dword = _cap_u32(cfg, offset, 0x08 + i * 4, cap_end)
+            if dword is None:
+                break
+            vector.append(f"0x{dword:08X}")
+        if vector:
+            fields["acs_egress_control_vector"] = vector
+    return fields
+
+
+def decode_sriov(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Single Root I/O Virtualization (0x0010)."""
+    fields = {}
+    cap = _cap_u32(cfg, offset, 0x04, cap_end)
+    if cap is not None:
+        fields["sriov_capabilities"] = _reg(
+            cap, 4,
+            vf_migration_capable=_bit(cap, 0),
+            ari_capable_hierarchy=_bit(cap, 1),
+            vf_migration_interrupt_message_number=_bits(cap, 31, 21),
+        )
+    ctl = _cap_u16(cfg, offset, 0x08, cap_end)
+    if ctl is not None:
+        fields["sriov_control"] = _reg(
+            ctl, 2,
+            vf_enable=_bit(ctl, 0),
+            vf_migration_enable=_bit(ctl, 1),
+            vf_migration_interrupt_enable=_bit(ctl, 2),
+            vf_memory_space_enable=_bit(ctl, 3),
+            ari_capable_hierarchy_enable=_bit(ctl, 4),
+        )
+    status = _cap_u16(cfg, offset, 0x0A, cap_end)
+    if status is not None:
+        fields["sriov_status"] = _reg(
+            status, 2,
+            vf_migration_status=_bit(status, 0),
+        )
+    initial_vfs = _cap_u16(cfg, offset, 0x0C, cap_end)
+    if initial_vfs is not None:
+        fields["initial_vfs"] = initial_vfs
+    total_vfs = _cap_u16(cfg, offset, 0x0E, cap_end)
+    if total_vfs is not None:
+        fields["total_vfs"] = total_vfs
+    num_vfs = _cap_u16(cfg, offset, 0x10, cap_end)
+    if num_vfs is not None:
+        fields["num_vfs"] = num_vfs
+    if offset + 0x13 <= cap_end:
+        dep_link = _u8(cfg, offset + 0x12)
+        if dep_link is not None:
+            fields["function_dependency_link"] = dep_link
+    first_vf_offset = _cap_u16(cfg, offset, 0x14, cap_end)
+    if first_vf_offset is not None:
+        fields["first_vf_offset"] = first_vf_offset
+    vf_stride = _cap_u16(cfg, offset, 0x16, cap_end)
+    if vf_stride is not None:
+        fields["vf_stride"] = vf_stride
+    vf_device_id = _cap_u16(cfg, offset, 0x1A, cap_end)
+    if vf_device_id is not None:
+        fields["vf_device_id"] = vf_device_id
+        fields["vf_device_id_hex"] = f"0x{vf_device_id:04X}"
+    # Supported Page Sizes: bit n means a 2^(n+12)-byte page size.
+    supported = _cap_u32(cfg, offset, 0x1C, cap_end)
+    if supported is not None:
+        fields["supported_page_sizes"] = _reg(
+            supported, 4,
+            page_sizes=[
+                _format_size(1 << (12 + i)) for i in range(32) if supported & (1 << i)
+            ],
+            page_sizes_bytes=[1 << (12 + i) for i in range(32) if supported & (1 << i)],
+        )
+    system = _cap_u32(cfg, offset, 0x20, cap_end)
+    if system is not None:
+        selected = [i for i in range(32) if system & (1 << i)]
+        fields["system_page_size"] = _reg(
+            system, 4,
+            page_size=_format_size(1 << (12 + selected[0])) if len(selected) == 1 else None,
+            page_size_bytes=(1 << (12 + selected[0])) if len(selected) == 1 else None,
+        )
+    vf_bars = []
+    for i in range(6):
+        bar = _cap_u32(cfg, offset, 0x24 + i * 4, cap_end)
+        if bar is None:
+            break
+        vf_bars.append(
+            {"index": i, "value": bar, "value_hex": f"0x{bar:08X}", "kind": decode_bar(bar)}
+        )
+    if vf_bars:
+        fields["vf_bars"] = vf_bars
+    mig_offset = _cap_u32(cfg, offset, 0x40, cap_end)
+    if mig_offset is not None:
+        fields["vf_migration_state_array_offset"] = _reg(
+            mig_offset, 4,
+            bir=_bits(mig_offset, 2, 0),
+            array_offset_bytes=_bits(mig_offset, 31, 3) << 3,
+        )
+    return fields
+
+
+def decode_resizable_bar(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Resizable BAR (0x0015).
+
+    The capability repeats one Capability/Control dword pair per
+    resizable BAR. The first Capability dword's Number of Resizable
+    BARs field (bits 4:3) encodes (count - 1). Supported-size mask
+    bit (12 + n) and Control BAR Size value n both mean 2^(20 + n)
+    bytes (n = 0 is 1 MiB).
+    """
+    fields = {}
+    first_cap = _cap_u32(cfg, offset, 0x04, cap_end)
+    if first_cap is None:
+        return fields
+    count = _bits(first_cap, 4, 3) + 1
+    fields["number_of_resizable_bars"] = count
+    bars = []
+    for i in range(count):
+        rel = 0x04 + i * 8
+        cap = _cap_u32(cfg, offset, rel, cap_end)
+        ctl = _cap_u32(cfg, offset, rel + 4, cap_end)
+        if cap is None or ctl is None:
+            break
+        sizes_mask = _bits(cap, 31, 12)
+        current_enc = _bits(ctl, 13, 8)
+        current_bytes = 1 << (20 + current_enc)
+        bars.append(
+            {
+                "bar_index": _bits(cap, 2, 0),
+                "capability": _reg(cap, 4),
+                "supported_sizes_mask": sizes_mask,
+                "supported_sizes_mask_hex": f"0x{sizes_mask:05X}",
+                "supported_sizes": [
+                    _format_size(1 << (20 + n)) for n in range(20) if sizes_mask & (1 << n)
+                ],
+                "supported_sizes_bytes": [
+                    1 << (20 + n) for n in range(20) if sizes_mask & (1 << n)
+                ],
+                "control": _reg(ctl, 4),
+                "control_bar_index": _bits(ctl, 2, 0),
+                "current_size_encoding": current_enc,
+                "current_size": _format_size(current_bytes),
+                "current_size_bytes": current_bytes,
+            }
+        )
+    if bars:
+        fields["bars"] = bars
+    return fields
+
+
+def decode_secondary_pcie(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Secondary PCI Express (0x0019): Link Control 3, Lane Error Status,
+    and the per-lane Equalization Control registers."""
+    fields = {}
+    lc3 = _cap_u32(cfg, offset, 0x04, cap_end)
+    if lc3 is not None:
+        fields["link_control_3"] = _reg(
+            lc3, 4,
+            perform_equalization=_bit(lc3, 0),
+            link_equalization_request_interrupt_enable=_bit(lc3, 1),
+        )
+    lane_err = _cap_u32(cfg, offset, 0x08, cap_end)
+    if lane_err is not None:
+        fields["lane_error_status"] = _reg(
+            lane_err, 4,
+            lanes_with_errors=[i for i in range(32) if lane_err & (1 << i)],
+        )
+    # Equalization Control is one 16-bit register per lane from +0x0C;
+    # the lane count comes from the link width when known.
+    lane_count = ctx.get("link_width") or 32
+    lanes = []
+    for lane in range(min(lane_count, 32)):
+        val = _cap_u16(cfg, offset, 0x0C + lane * 2, cap_end)
+        if val is None:
+            break
+        lanes.append(
+            {
+                "lane": lane,
+                "value": val,
+                "value_hex": f"0x{val:04X}",
+                "downstream_port_transmitter_preset": _bits(val, 3, 0),
+                "downstream_port_receiver_preset_hint": _bits(val, 7, 4),
+                "upstream_port_transmitter_preset": _bits(val, 11, 8),
+                "upstream_port_receiver_preset_hint": _bits(val, 15, 12),
+            }
+        )
+    if lanes:
+        fields["equalization_control"] = lanes
+    return fields
+
+
+DPC_TRIGGER_REASONS = {
+    0: "Uncorrectable Non-Fatal Error",
+    1: "Uncorrectable Fatal Error",
+    2: "ERR_NONFATAL Message Received",
+    3: "ERR_FATAL Message Received",
+}
+DPC_TRIGGER_REASON_EXTENSIONS = {
+    0: "Reason in Trigger Reason field",
+    1: "Software Trigger",
+    2: "RP PIO Error",
+    3: "Reserved",
+}
+
+
+def decode_dpc(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """Downstream Port Containment (0x001D)."""
+    fields = {}
+    cap = _cap_u16(cfg, offset, 0x04, cap_end)
+    if cap is not None:
+        fields["dpc_capability"] = _reg(
+            cap, 2,
+            interrupt_message_number=_bits(cap, 4, 0),
+            # RP PIO Log Size: 0 = 2 DWords of RP PIO Header Log, 1 = 4 DWords.
+            rp_pio_log_size_dw=4 if _bit(cap, 5) else 2,
+            poisoned_tlp_egress_blocked_error_logging_capable=_bit(cap, 6),
+            software_triggering_supported=_bit(cap, 7),
+            rp_extensions_for_pio_error_logging_supported=_bit(cap, 10),
+            dl_active_err_cor_signaling_supported=_bit(cap, 11),
+        )
+    ctl = _cap_u16(cfg, offset, 0x06, cap_end)
+    if ctl is not None:
+        fields["dpc_control"] = _reg(
+            ctl, 2,
+            dpc_trigger_enable_nonfatal=_bit(ctl, 0),
+            dpc_trigger_enable_fatal=_bit(ctl, 1),
+            dpc_interrupt_enable=_bit(ctl, 2),
+            software_trigger=_bit(ctl, 3),
+            poisoned_tlp_egress_blocking_enable=_bit(ctl, 4),
+            dl_active_err_cor_signaling_enable=_bit(ctl, 5),
+        )
+    status = _cap_u16(cfg, offset, 0x08, cap_end)
+    if status is not None:
+        reason = _bits(status, 1, 0)
+        reason_ext = _bits(status, 7, 6)
+        fields["dpc_status"] = _reg(
+            status, 2,
+            trigger_reason=reason,
+            trigger_reason_name=DPC_TRIGGER_REASONS[reason],
+            dpc_interrupt_status=_bit(status, 2),
+            dpc_trigger_status=_bit(status, 3),
+            rp_busy=_bit(status, 4),
+            trigger_reason_extension=reason_ext,
+            trigger_reason_extension_name=DPC_TRIGGER_REASON_EXTENSIONS[reason_ext],
+            dl_active_err_cor_status=_bit(status, 8),
+        )
+    src_id = _cap_u16(cfg, offset, 0x0A, cap_end)
+    if src_id is not None:
+        fields["dpc_error_source_id"] = src_id
+        fields["dpc_error_source_id_hex"] = f"0x{src_id:04X}"
+    # RP PIO registers are decoded as raw values; their bit meanings
+    # mirror the AER uncorrectable-error tables.
+    for rel, key in (
+        (0x0C, "rp_pio_status"),
+        (0x10, "rp_pio_mask"),
+        (0x14, "rp_pio_severity"),
+        (0x18, "rp_pio_system_error_control"),
+        (0x1C, "rp_pio_exception"),
+    ):
+        val = _cap_u32(cfg, offset, rel, cap_end)
+        if val is not None:
+            fields[key] = _reg(val, 4)
+    return fields
+
+
+def _t_power_on_us(value: int, scale: int) -> int:
+    """L1SS T_POWER_ON encoding: microseconds = Value * 2^Scale."""
+    return value * (1 << scale)
+
+
+def decode_l1ss(cfg: bytes, offset: int, cap_end: int, ctx: dict) -> dict:
+    """L1 PM Substates (0x001E)."""
+    fields = {}
+    cap = _cap_u32(cfg, offset, 0x04, cap_end)
+    if cap is not None:
+        val = _bits(cap, 31, 24)
+        scale = _bits(cap, 23, 16)
+        fields["l1_pm_substates_capabilities"] = _reg(
+            cap, 4,
+            pci_pm_l12_supported=_bit(cap, 0),
+            pci_pm_l11_supported=_bit(cap, 1),
+            aspm_l12_supported=_bit(cap, 2),
+            aspm_l11_supported=_bit(cap, 3),
+            l1_pm_substates_supported=_bit(cap, 4),
+            port_common_mode_restore_time_us=_bits(cap, 15, 8),
+            port_t_power_on_scale=scale,
+            port_t_power_on_value=val,
+            port_t_power_on_us=_t_power_on_us(val, scale),
+        )
+    ctl1 = _cap_u32(cfg, offset, 0x08, cap_end)
+    if ctl1 is not None:
+        val = _bits(ctl1, 31, 24)
+        scale = _bits(ctl1, 23, 16)
+        fields["l1_pm_substates_control_1"] = _reg(
+            ctl1, 4,
+            pci_pm_l12_enable=_bit(ctl1, 0),
+            pci_pm_l11_enable=_bit(ctl1, 1),
+            aspm_l12_enable=_bit(ctl1, 2),
+            aspm_l11_enable=_bit(ctl1, 3),
+            l12_threshold_value=_bits(ctl1, 9, 4),
+            common_mode_restore_time_us=_bits(ctl1, 15, 8),
+            t_power_on_scale=scale,
+            t_power_on_value=val,
+            t_power_on_us=_t_power_on_us(val, scale),
+        )
+    ctl2 = _cap_u32(cfg, offset, 0x0C, cap_end)
+    if ctl2 is not None:
+        val = _bits(ctl2, 7, 3)
+        scale = _bits(ctl2, 1, 0)
+        fields["l1_pm_substates_control_2"] = _reg(
+            ctl2, 4,
+            t_power_on_scale=scale,
+            t_power_on_value=val,
+            t_power_on_us=_t_power_on_us(val, scale),
+        )
+    return fields
+
+
+EXT_CAP_DECODERS = {
+    0x0001: decode_aer,
+    0x000D: decode_acs,
+    0x0010: decode_sriov,
+    0x0015: decode_resizable_bar,
+    0x0019: decode_secondary_pcie,
+    0x001D: decode_dpc,
+    0x001E: decode_l1ss,
+}
+
+
+# ---------------- whole-config decode ----------------
+def decode_capabilities(cfg: bytes) -> list:
+    """Decode the standard Capabilities List into structured entries."""
+    decoded = []
+    for ofs, capid, nxt in walk_capabilities(cfg):
+        cap_end = nxt if nxt > ofs else min(PCI_CONFIG_SIZE_STD, len(cfg))
+        cap_end = min(cap_end, len(cfg))
+        entry = {
+            "offset": ofs,
+            "offset_hex": f"0x{ofs:02X}",
+            "id": capid,
+            "id_hex": f"0x{capid:02X}",
+            "name": PCI_CAP_NAMES.get(capid, f"Unknown (0x{capid:02X})"),
+            "next_offset": nxt,
+            "fields": {},
+        }
+        if capid == PCIE_CAP_ID:
+            entry["fields"] = decode_pcie_cap(cfg, ofs, cap_end)
+        decoded.append(entry)
+    return decoded
+
+
+def decode_extended_capabilities(cfg: bytes) -> list:
+    """Decode PCIe Extended Capabilities into structured entries."""
+    # Cross-capability context: negotiated (else maximum) link width,
+    # used to bound per-lane registers such as Equalization Control.
+    ctx = {}
+    pcie_off = find_pcie_cap_from_cfg(cfg)
+    if pcie_off is not None:
+        link_status = _u16(cfg, pcie_off + PCIE_LINK_STATUS_OFF)
+        width = _bits(link_status, 9, 4) if link_status is not None else 0
+        if not width:
+            link_cap = _u32(cfg, pcie_off + PCIE_LINK_CAP_OFF)
+            width = _bits(link_cap, 9, 4) if link_cap is not None else 0
+        if width:
+            ctx["link_width"] = width
+
+    decoded = []
+    for ofs, capid, nxt, ver in walk_extended_capabilities(cfg):
+        cap_end = nxt if nxt > ofs else len(cfg)
+        cap_end = min(cap_end, len(cfg))
+        entry = {
+            "offset": ofs,
+            "offset_hex": f"0x{ofs:03X}",
+            "id": capid,
+            "id_hex": f"0x{capid:04X}",
+            "version": ver,
+            "name": PCIE_EXT_CAP_NAMES.get(capid, f"Unknown (0x{capid:04X})"),
+            "next_offset": nxt,
+            "fields": {},
+        }
+        decoder = EXT_CAP_DECODERS.get(capid)
+        if decoder is not None:
+            entry["fields"] = decoder(cfg, ofs, cap_end, ctx)
+        decoded.append(entry)
+    return decoded
+
+
+def decode_config(cfg: bytes, bdf: Optional[str] = None) -> dict:
+    """Decode a whole config-space snapshot into one structured dict.
+
+    Schema: {"device": {...}, "header": {...}, "capabilities": [...],
+    "extended_capabilities": [...]}. Each capability entry carries
+    offset/id/name plus a "fields" dict of decoded registers; each
+    register is {"value": int, "value_hex": str, <subfields...>}.
+    """
+    header = decode_header(cfg)
+    device = {}
+    if bdf is not None:
+        device["bdf"] = normalize_bdf(bdf)
+    device.update(
+        {
+            "vendor_id": header["vendor_id"],
+            "vendor_id_hex": f"0x{header['vendor_id']:04X}",
+            "device_id": header["device_id"],
+            "device_id_hex": f"0x{header['device_id']:04X}",
+            "header_type": header["header_type"],
+            "class_code": header["class_code_combined"],
+            "class_name": header["class_name"],
+        }
+    )
+    return {
+        "device": device,
+        "header": header,
+        "capabilities": decode_capabilities(cfg),
+        "extended_capabilities": decode_extended_capabilities(cfg),
+    }
 
 
 # ---------------- safety helpers ----------------
@@ -573,129 +1614,293 @@ def class_name(classcode: int, subclass: int, prog_if: int) -> str:
     return PCI_CLASS_NAMES.get(classcode, f"Unknown class 0x{classcode:02X}")
 
 
-def print_header(cfg: bytes):
-    """Print the PCI header, branching on Header Type (Type 0 vs Type 1)."""
+def decode_header(cfg: bytes) -> dict:
+    """Decode the 64-byte PCI header into a structured dict.
+
+    Type 0 and Type 1 layouts are decoded field by field; other header
+    types fall back to raw dwords. Raises ValueError if cfg is shorter
+    than the 64-byte header.
+    """
     if len(cfg) < 64:
         raise ValueError(f"Config space too short to decode header: got {len(cfg)} bytes")
-    print_table_header("<PCI header>")
     vendor, device = struct.unpack_from("<HH", cfg, 0x00)
-    field(0x00, "15:0", "Vendor ID", "RO", vendor, 4)
-    field(0x02, "15:0", "Device ID", "RO", device, 4)
-
     command, status = struct.unpack_from("<HH", cfg, 0x04)
-    field(0x04, "15:0", "Command", "RW", command, 4)
-    field(0x06, "15:0", "Status", "RO/RC", status, 4)
-
     rev, prog_if, subclass, classcode = struct.unpack_from("<BBBB", cfg, 0x08)
-    field(0x08, "7:0", "Revision ID", "RO", rev, 2)
-    field(0x09, "7:0", "Prog IF", "RO", prog_if, 2)
-    field(0x0A, "7:0", "Subclass", "RO", subclass, 2)
-    field(0x0B, "7:0", "Class Code", "RO", classcode, 2)
-    combined_class = (classcode << 16) | (subclass << 8) | prog_if
-    print(f"Class: 0x{combined_class:06X} ({class_name(classcode, subclass, prog_if)})")
-
     cacheline, latency, header_type, bist = struct.unpack_from("<BBBB", cfg, 0x0C)
-    field(0x0C, "7:0", "Cache Line Size", "RW", cacheline, 2)
-    field(0x0D, "7:0", "Latency Timer", "RW", latency, 2)
-    field(0x0E, "7:0", "Header Type", "RO", header_type, 2)
-    field(0x0F, "7:0", "BIST", "RO/WO", bist, 2)
+    combined_class = (classcode << 16) | (subclass << 8) | prog_if
+    header = {
+        "vendor_id": vendor,
+        "device_id": device,
+        "command": command,
+        "status": status,
+        "revision_id": rev,
+        "prog_if": prog_if,
+        "subclass": subclass,
+        "class_code": classcode,
+        "class_code_combined": f"0x{combined_class:06X}",
+        "class_name": class_name(classcode, subclass, prog_if),
+        "cache_line_size": cacheline,
+        "latency_timer": latency,
+        "header_type": header_type & 0x7F,
+        "header_type_raw": header_type,
+        "bist": bist,
+    }
 
-    htype = header_type & 0x7F
+    def bars(count):
+        result = []
+        for i in range(count):
+            bar, = struct.unpack_from("<I", cfg, 0x10 + i * 4)
+            result.append(
+                {
+                    "index": i,
+                    "value": bar,
+                    "value_hex": f"0x{bar:08X}",
+                    "kind": decode_bar(bar),
+                }
+            )
+        return result
+
+    htype = header["header_type"]
     if htype == PCI_HEADER_TYPE_NORMAL:
-        for i in range(6):
-            bar, = struct.unpack_from("<I", cfg, 0x10 + i * 4)
-            field(0x10 + i * 4, "31:0", f"BAR{i} ({decode_bar(bar)})", "RW", bar, 8)
-
+        header["bars"] = bars(6)
         cardbus, = struct.unpack_from("<I", cfg, 0x28)
-        field(0x28, "31:0", "CardBus CIS Ptr", "RO", cardbus, 8)
-
+        header["cardbus_cis_ptr"] = cardbus
         subsys_vendor, subsys_id = struct.unpack_from("<HH", cfg, 0x2C)
-        field(0x2C, "15:0", "Subsystem Vendor ID", "RO", subsys_vendor, 4)
-        field(0x2E, "15:0", "Subsystem ID", "RO", subsys_id, 4)
-
+        header["subsystem_vendor_id"] = subsys_vendor
+        header["subsystem_id"] = subsys_id
         exp_rom, = struct.unpack_from("<I", cfg, 0x30)
-        field(0x30, "31:0", "Expansion ROM BAR", "RW", exp_rom, 8)
-
-        cap_ptr = cfg[0x34]
-        field(0x34, "7:0", "Capabilities Ptr", "RO", cap_ptr, 2)
-
+        header["expansion_rom_bar"] = exp_rom
+        header["capabilities_ptr"] = cfg[0x34]
         intr_line, intr_pin, min_gnt, max_lat = struct.unpack_from("<BBBB", cfg, 0x3C)
-        field(0x3C, "7:0", "Interrupt Line", "RW", intr_line, 2)
-        field(0x3D, "7:0", "Interrupt Pin", "RO", intr_pin, 2)
-        field(0x3E, "7:0", "Min_Gnt", "RO", min_gnt, 2)
-        field(0x3F, "7:0", "Max_Lat", "RO", max_lat, 2)
+        header["interrupt_line"] = intr_line
+        header["interrupt_pin"] = intr_pin
+        header["min_gnt"] = min_gnt
+        header["max_lat"] = max_lat
     elif htype == PCI_HEADER_TYPE_BRIDGE:
-        for i in range(2):
-            bar, = struct.unpack_from("<I", cfg, 0x10 + i * 4)
-            field(0x10 + i * 4, "31:0", f"BAR{i} ({decode_bar(bar)})", "RW", bar, 8)
-
+        header["bars"] = bars(2)
         primary, secondary, subordinate, sec_latency = struct.unpack_from("<BBBB", cfg, 0x18)
-        field(0x18, "7:0", "Primary Bus", "RW", primary, 2)
-        field(0x19, "7:0", "Secondary Bus", "RW", secondary, 2)
-        field(0x1A, "7:0", "Subordinate Bus", "RW", subordinate, 2)
-        field(0x1B, "7:0", "Secondary Latency Timer", "RW", sec_latency, 2)
-
+        header["primary_bus"] = primary
+        header["secondary_bus"] = secondary
+        header["subordinate_bus"] = subordinate
+        header["secondary_latency_timer"] = sec_latency
         io_base, io_limit, sec_status = struct.unpack_from("<BBH", cfg, 0x1C)
-        field(0x1C, "7:0", "IO Base", "RW", io_base, 2)
-        field(0x1D, "7:0", "IO Limit", "RW", io_limit, 2)
-        field(0x1E, "15:0", "Secondary Status", "RO/RC", sec_status, 4)
-
+        header["io_base"] = io_base
+        header["io_limit"] = io_limit
+        header["secondary_status"] = sec_status
         mem_base, mem_limit = struct.unpack_from("<HH", cfg, 0x20)
-        field(0x20, "15:0", "Memory Base", "RW", mem_base, 4)
-        field(0x22, "15:0", "Memory Limit", "RW", mem_limit, 4)
-
+        header["memory_base"] = mem_base
+        header["memory_limit"] = mem_limit
         pref_base, pref_limit = struct.unpack_from("<HH", cfg, 0x24)
-        field(0x24, "15:0", "Prefetchable Memory Base", "RW", pref_base, 4)
-        field(0x26, "15:0", "Prefetchable Memory Limit", "RW", pref_limit, 4)
-
+        header["prefetchable_memory_base"] = pref_base
+        header["prefetchable_memory_limit"] = pref_limit
         pref_base_upper, = struct.unpack_from("<I", cfg, 0x28)
-        field(0x28, "31:0", "Prefetchable Base Upper", "RW", pref_base_upper, 8)
+        header["prefetchable_base_upper"] = pref_base_upper
         pref_limit_upper, = struct.unpack_from("<I", cfg, 0x2C)
-        field(0x2C, "31:0", "Prefetchable Limit Upper", "RW", pref_limit_upper, 8)
-
+        header["prefetchable_limit_upper"] = pref_limit_upper
         io_base_upper, io_limit_upper = struct.unpack_from("<HH", cfg, 0x30)
-        field(0x30, "15:0", "IO Base Upper", "RW", io_base_upper, 4)
-        field(0x32, "15:0", "IO Limit Upper", "RW", io_limit_upper, 4)
-
-        cap_ptr = cfg[0x34]
-        field(0x34, "7:0", "Capabilities Ptr", "RO", cap_ptr, 2)
-
+        header["io_base_upper"] = io_base_upper
+        header["io_limit_upper"] = io_limit_upper
+        header["capabilities_ptr"] = cfg[0x34]
         exp_rom, = struct.unpack_from("<I", cfg, 0x38)
-        field(0x38, "31:0", "Expansion ROM BAR", "RW", exp_rom, 8)
-
+        header["expansion_rom_bar"] = exp_rom
         intr_line, intr_pin, bridge_ctl = struct.unpack_from("<BBH", cfg, 0x3C)
-        field(0x3C, "7:0", "Interrupt Line", "RW", intr_line, 2)
-        field(0x3D, "7:0", "Interrupt Pin", "RO", intr_pin, 2)
-        field(0x3E, "15:0", "Bridge Control", "RW", bridge_ctl, 4)
+        header["interrupt_line"] = intr_line
+        header["interrupt_pin"] = intr_pin
+        header["bridge_control"] = bridge_ctl
     else:
-        print(f"Unsupported Header Type {htype}: showing raw dwords 0x10-0x3F")
+        raw = []
         for ofs in range(0x10, 0x40, 4):
             val, = struct.unpack_from("<I", cfg, ofs)
-            field(ofs, "31:0", f"Dword 0x{ofs:02X}", "RO", val, 8)
+            raw.append({"offset": ofs, "value": val, "value_hex": f"0x{val:08X}"})
+        header["raw_dwords"] = raw
+    return header
 
 
-def print_caps(caps):
+def render_header(header: dict):
+    """Print a decoded header dict as the classic field table."""
+    print_table_header("<PCI header>")
+    field(0x00, "15:0", "Vendor ID", "RO", header["vendor_id"], 4)
+    field(0x02, "15:0", "Device ID", "RO", header["device_id"], 4)
+    field(0x04, "15:0", "Command", "RW", header["command"], 4)
+    field(0x06, "15:0", "Status", "RO/RC", header["status"], 4)
+    field(0x08, "7:0", "Revision ID", "RO", header["revision_id"], 2)
+    field(0x09, "7:0", "Prog IF", "RO", header["prog_if"], 2)
+    field(0x0A, "7:0", "Subclass", "RO", header["subclass"], 2)
+    field(0x0B, "7:0", "Class Code", "RO", header["class_code"], 2)
+    print(f"Class: {header['class_code_combined']} ({header['class_name']})")
+    field(0x0C, "7:0", "Cache Line Size", "RW", header["cache_line_size"], 2)
+    field(0x0D, "7:0", "Latency Timer", "RW", header["latency_timer"], 2)
+    field(0x0E, "7:0", "Header Type", "RO", header["header_type_raw"], 2)
+    field(0x0F, "7:0", "BIST", "RO/WO", header["bist"], 2)
+
+    htype = header["header_type"]
+    if htype == PCI_HEADER_TYPE_NORMAL:
+        for bar in header["bars"]:
+            field(
+                0x10 + bar["index"] * 4, "31:0",
+                f"BAR{bar['index']} ({bar['kind']})", "RW", bar["value"], 8,
+            )
+        field(0x28, "31:0", "CardBus CIS Ptr", "RO", header["cardbus_cis_ptr"], 8)
+        field(0x2C, "15:0", "Subsystem Vendor ID", "RO", header["subsystem_vendor_id"], 4)
+        field(0x2E, "15:0", "Subsystem ID", "RO", header["subsystem_id"], 4)
+        field(0x30, "31:0", "Expansion ROM BAR", "RW", header["expansion_rom_bar"], 8)
+        field(0x34, "7:0", "Capabilities Ptr", "RO", header["capabilities_ptr"], 2)
+        field(0x3C, "7:0", "Interrupt Line", "RW", header["interrupt_line"], 2)
+        field(0x3D, "7:0", "Interrupt Pin", "RO", header["interrupt_pin"], 2)
+        field(0x3E, "7:0", "Min_Gnt", "RO", header["min_gnt"], 2)
+        field(0x3F, "7:0", "Max_Lat", "RO", header["max_lat"], 2)
+    elif htype == PCI_HEADER_TYPE_BRIDGE:
+        for bar in header["bars"]:
+            field(
+                0x10 + bar["index"] * 4, "31:0",
+                f"BAR{bar['index']} ({bar['kind']})", "RW", bar["value"], 8,
+            )
+        field(0x18, "7:0", "Primary Bus", "RW", header["primary_bus"], 2)
+        field(0x19, "7:0", "Secondary Bus", "RW", header["secondary_bus"], 2)
+        field(0x1A, "7:0", "Subordinate Bus", "RW", header["subordinate_bus"], 2)
+        field(0x1B, "7:0", "Secondary Latency Timer", "RW", header["secondary_latency_timer"], 2)
+        field(0x1C, "7:0", "IO Base", "RW", header["io_base"], 2)
+        field(0x1D, "7:0", "IO Limit", "RW", header["io_limit"], 2)
+        field(0x1E, "15:0", "Secondary Status", "RO/RC", header["secondary_status"], 4)
+        field(0x20, "15:0", "Memory Base", "RW", header["memory_base"], 4)
+        field(0x22, "15:0", "Memory Limit", "RW", header["memory_limit"], 4)
+        field(0x24, "15:0", "Prefetchable Memory Base", "RW", header["prefetchable_memory_base"], 4)
+        field(0x26, "15:0", "Prefetchable Memory Limit", "RW", header["prefetchable_memory_limit"], 4)
+        field(0x28, "31:0", "Prefetchable Base Upper", "RW", header["prefetchable_base_upper"], 8)
+        field(0x2C, "31:0", "Prefetchable Limit Upper", "RW", header["prefetchable_limit_upper"], 8)
+        field(0x30, "15:0", "IO Base Upper", "RW", header["io_base_upper"], 4)
+        field(0x32, "15:0", "IO Limit Upper", "RW", header["io_limit_upper"], 4)
+        field(0x34, "7:0", "Capabilities Ptr", "RO", header["capabilities_ptr"], 2)
+        field(0x38, "31:0", "Expansion ROM BAR", "RW", header["expansion_rom_bar"], 8)
+        field(0x3C, "7:0", "Interrupt Line", "RW", header["interrupt_line"], 2)
+        field(0x3D, "7:0", "Interrupt Pin", "RO", header["interrupt_pin"], 2)
+        field(0x3E, "15:0", "Bridge Control", "RW", header["bridge_control"], 4)
+    else:
+        print(f"Unsupported Header Type {htype}: showing raw dwords 0x10-0x3F")
+        for dword in header["raw_dwords"]:
+            field(dword["offset"], "31:0", f"Dword 0x{dword['offset']:02X}", "RO", dword["value"], 8)
+
+
+def print_header(cfg: bytes):
+    """Print the PCI header, branching on Header Type (Type 0 vs Type 1)."""
+    render_header(decode_header(cfg))
+
+
+# ---------------- text rendering of decoded fields ----------------
+_LABEL_TOKENS = {
+    "acs": "ACS", "aer": "AER", "ari": "ARI", "aspm": "ASPM",
+    "atomicop": "AtomicOp", "bar": "BAR", "bars": "BARs", "bcr": "BCR",
+    "bir": "BIR", "cas": "CAS", "cls": "CLS", "cm": "CM", "crs": "CRS",
+    "dl": "DL", "dllp": "DLLP", "dpc": "DPC", "dw": "DW", "ecrc": "ECRC",
+    "err": "ERR", "flr": "FLR", "fmt": "Fmt", "gts": "GT/s", "id": "ID",
+    "ido": "IDO", "l0s": "L0s", "l1": "L1", "l11": "L1.1", "l12": "L1.2",
+    "ln": "LN", "ltr": "LTR", "mrl": "MRL", "obff": "OBFF", "pcie": "PCIe",
+    "pci": "PCI", "pio": "PIO", "pm": "PM", "pme": "PME", "rp": "RP",
+    "skp": "SKP", "sos": "SOS", "sriov": "SR-IOV", "t": "T", "tlp": "TLP",
+    "tph": "TPH", "us": "µs", "vf": "VF", "vfs": "VFs",
+}
+# Companion keys rendered in parentheses after their base key, e.g.
+# max_link_speed=4 with max_link_speed_name="16.0 GT/s (Gen4)" renders
+# as "Max link speed: 4 (16.0 GT/s (Gen4))".
+_SUFFIX_FORMATS = {
+    "name": lambda v: str(v),
+    "bytes": lambda v: f"{v} bytes",
+    "us": lambda v: f"{v} µs",
+    "hex": lambda v: str(v),
+}
+
+
+def _label(key: str) -> str:
+    text = " ".join(_LABEL_TOKENS.get(word, word) for word in key.split("_"))
+    return text[:1].upper() + text[1:]
+
+
+def _format_scalar(value) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if value is None:
+        return "(none)"
+    return str(value)
+
+
+def _render_fields(fields: dict, indent: int = 4) -> list:
+    """Render a decoded fields dict as indented text lines."""
+    lines = []
+    pad = " " * indent
+    consumed = set()
+    for key in fields:
+        for suffix in _SUFFIX_FORMATS:
+            if key.endswith("_" + suffix) and key[: -(len(suffix) + 1)] in fields:
+                consumed.add(key)
+    for key, val in fields.items():
+        if key in ("value", "value_hex") or key in consumed:
+            continue
+        label = _label(key)
+        if isinstance(val, dict):
+            if "value_hex" in val:
+                lines.append(f"{pad}{label}: {val['value_hex']}")
+            else:
+                lines.append(f"{pad}{label}:")
+            lines.extend(_render_fields(val, indent + 2))
+        elif isinstance(val, list):
+            if not val:
+                lines.append(f"{pad}{label}: (none)")
+            elif all(not isinstance(item, (dict, list)) for item in val):
+                joined = ", ".join(_format_scalar(item) for item in val)
+                lines.append(f"{pad}{label}: {joined}")
+            else:
+                lines.append(f"{pad}{label}:")
+                for i, item in enumerate(val):
+                    if isinstance(item, dict):
+                        head = f"{pad}  [{i}]"
+                        if "value_hex" in item:
+                            head += f" {item['value_hex']}"
+                        lines.append(head)
+                        lines.extend(_render_fields(item, indent + 4))
+                    else:
+                        lines.append(f"{pad}  [{i}] {_format_scalar(item)}")
+        else:
+            text = f"{pad}{label}: {_format_scalar(val)}"
+            extras = [
+                fmt(fields[f"{key}_{suffix}"])
+                for suffix, fmt in _SUFFIX_FORMATS.items()
+                if f"{key}_{suffix}" in fields
+            ]
+            if extras:
+                text += f" ({', '.join(extras)})"
+            lines.append(text)
+    return lines
+
+
+def print_capabilities(caps: list):
+    """Print decoded standard capabilities with their decoded fields."""
     print("\n<Capabilities List>")
     print("Offset  ID   Next  Name")
     print("-" * 41)
     if not caps:
         print("(none)")
         return
-    for ofs, capid, nxt in caps:
-        name = PCI_CAP_NAMES.get(capid, f"Unknown (0x{capid:02X})")
-        print(f"0x{ofs:02X}   0x{capid:02X}  0x{nxt:02X}  {name}")
+    for cap in caps:
+        print(f"0x{cap['offset']:02X}   0x{cap['id']:02X}  0x{cap['next_offset']:02X}  {cap['name']}")
+        for line in _render_fields(cap["fields"], 4):
+            print(line)
 
 
-def print_ext_caps(ext_caps):
+def print_extended_capabilities(ext_caps: list):
+    """Print decoded Extended Capabilities with their decoded fields."""
     print("\n<Extended Capabilities List>")
     print("Offset  ID      Next   Ver  Name")
     print("-" * 41)
     if not ext_caps:
         print("(none - extended config not available or no extended capabilities)")
         return
-    for ofs, capid, nxt, ver in ext_caps:
-        name = PCIE_EXT_CAP_NAMES.get(capid, f"Unknown (0x{capid:04X})")
-        print(f"0x{ofs:03X}   0x{capid:04X}  0x{nxt:03X}  v{ver}   {name}")
+    for cap in ext_caps:
+        print(
+            f"0x{cap['offset']:03X}   0x{cap['id']:04X}  0x{cap['next_offset']:03X}  "
+            f"v{cap['version']}   {cap['name']}"
+        )
+        for line in _render_fields(cap["fields"], 4):
+            print(line)
 
 
 def main() -> int:
@@ -734,6 +1939,12 @@ def main() -> int:
     )
     parser.add_argument("--flr", action="store_true", help="Trigger Function Level Reset")
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the decoded header and capabilities as JSON "
+        "(dump mode only; cannot be combined with -w/--link-disable/--hot-reset/--flr)",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="Skip confirmation prompts for write/reset operations (use with care)",
@@ -746,14 +1957,25 @@ def main() -> int:
         parser.error(str(exc))
         return 2
 
+    if args.json and (args.w or args.link_disable or args.hot_reset or args.flr):
+        parser.error(
+            "--json is only available in dump mode; do not combine it with "
+            "-w, --link-disable, --hot-reset, or --flr"
+        )
+        return 2
+
     success = True
     try:
         no_action = not (args.v or args.w or args.link_disable or args.hot_reset or args.flr)
-        if args.v or no_action:
+        if args.v or args.json or no_action:
             cfg = read_config(bdf)
-            print_header(cfg)
-            print_caps(walk_capabilities(cfg))
-            print_ext_caps(walk_extended_capabilities(cfg))
+            decoded = decode_config(cfg, bdf)
+            if args.json:
+                print(json.dumps(decoded, indent=2, ensure_ascii=False))
+            else:
+                render_header(decoded["header"])
+                print_capabilities(decoded["capabilities"])
+                print_extended_capabilities(decoded["extended_capabilities"])
 
         if args.w:
             if not do_write(bdf, args.w[0], args.w[1], args.width, args.yes):
