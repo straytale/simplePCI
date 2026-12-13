@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# C / build artifacts
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.dylib
+*.exe
+*.out
+
+# Disk images and dumps
+*.img
+*.iso
+*.bin
+*.dump
+
+# Editor / OS
+*.swp
+*~
+.DS_Store
+*:Zone.Identifier
+.vscode/
