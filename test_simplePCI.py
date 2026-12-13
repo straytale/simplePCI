@@ -499,6 +499,191 @@ class TestDecodePcieCap(unittest.TestCase):
         self.assertIn("link_status", fields)
 
 
+class TestDevCap2DevCtl2Regression(unittest.TestCase):
+    """Regression tests for the QEMU-found DevCap2/DevCtl2 field-table
+    misalignment (fields from LN System CLS on were shifted by +2)."""
+
+    def pcie_fields(self, devcap2=None, devctl2=None):
+        cfg = bytearray(make_rich_cfg())
+        if devcap2 is not None:
+            struct.pack_into("<I", cfg, 0x50 + 0x24, devcap2)
+        if devctl2 is not None:
+            struct.pack_into("<H", cfg, 0x50 + 0x28, devctl2)
+        caps = sp.decode_capabilities(bytes(cfg))
+        return next(c for c in caps if c["id"] == 0x10)["fields"], bytes(cfg)
+
+    def test_qemu_devcap2_0x00300000(self):
+        # QEMU NVMe raw DevCap2: bits 20,21 set (ExtFmt+, EETLPPrefix+).
+        fields, cfg = self.pcie_fields(devcap2=0x00300000)
+        devcap2 = fields["device_capabilities_2"]
+        self.assertIs(devcap2["extended_fmt_field_supported"], True)
+        self.assertIs(devcap2["end_end_tlp_prefix_supported"], True)
+        self.assertEqual(devcap2["max_end_end_tlp_prefixes"], 4)  # encoding 0 -> 4
+        self.assertIs(devcap2["ten_bit_tag_completer_supported"], False)
+        self.assertIs(devcap2["ten_bit_tag_requester_supported"], False)
+        self.assertEqual(devcap2["obff_supported"], 0)
+        self.assertEqual(devcap2["ln_system_cls"], 0)
+        self.assertIs(devcap2["frs_supported"], False)
+        self.assertEqual(devcap2["emergency_power_reduction_supported"], 0)
+        self.assertIs(devcap2["emergency_power_reduction_init_required"], False)
+        # Text output must not repeat the old false report (requester: 3).
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sp.print_capabilities(sp.decode_capabilities(cfg))
+        text = out.getvalue()
+        self.assertIn("Extended Fmt field supported: yes", text)
+        self.assertIn("End end TLP prefix supported: yes", text)
+        self.assertIn("Max end end TLP prefixes: 4", text)
+        self.assertIn("Ten bit tag completer supported: no", text)
+        self.assertIn("Ten bit tag requester supported: no", text)
+        self.assertNotIn("Ten bit tag requester supported: 3", text)
+        self.assertNotIn("Ten bit tag requester supported: yes", text)
+        self.assertIn("OBFF supported: 0", text)
+        self.assertIn("FRS supported: no", text)
+
+    def test_ten_bit_tag_frs_ln_cls_and_obff_positions(self):
+        value = (2 << 14) | (1 << 16) | (1 << 17) | (3 << 18) | (1 << 27)
+        fields, _cfg = self.pcie_fields(devcap2=value)
+        devcap2 = fields["device_capabilities_2"]
+        self.assertEqual(devcap2["ln_system_cls"], 2)  # bits 15:14
+        self.assertIs(devcap2["ten_bit_tag_completer_supported"], True)  # bit 16
+        self.assertIs(devcap2["ten_bit_tag_requester_supported"], True)  # bit 17
+        self.assertEqual(devcap2["obff_supported"], 3)  # bits 19:18
+        self.assertIs(devcap2["extended_fmt_field_supported"], False)
+        self.assertIs(devcap2["frs_supported"], True)  # bit 27
+
+    def test_max_end_end_tlp_prefixes_encoding(self):
+        for encoding, expected in ((0, 4), (1, 1), (2, 2), (3, 3)):
+            with self.subTest(encoding=encoding):
+                fields, _cfg = self.pcie_fields(devcap2=(1 << 21) | (encoding << 22))
+                self.assertEqual(
+                    fields["device_capabilities_2"]["max_end_end_tlp_prefixes"], expected
+                )
+
+    def test_emergency_power_reduction_positions(self):
+        fields, _cfg = self.pcie_fields(devcap2=(2 << 24) | (1 << 26))
+        devcap2 = fields["device_capabilities_2"]
+        self.assertEqual(devcap2["emergency_power_reduction_supported"], 2)  # bits 25:24
+        self.assertIs(devcap2["emergency_power_reduction_init_required"], True)  # bit 26
+        # The old (wrong) positions, bits 28/29, must decode as nothing.
+        fields, _cfg = self.pcie_fields(devcap2=(1 << 28) | (1 << 29))
+        devcap2 = fields["device_capabilities_2"]
+        self.assertEqual(devcap2["emergency_power_reduction_supported"], 0)
+        self.assertIs(devcap2["emergency_power_reduction_init_required"], False)
+
+    def test_devctl2_epr_blocking_obff_positions(self):
+        fields, _cfg = self.pcie_fields(devctl2=(1 << 11) | (1 << 12) | (3 << 13))
+        devctl2 = fields["device_control_2"]
+        self.assertIs(devctl2["emergency_power_reduction_request"], True)  # bit 11
+        self.assertIs(devctl2["end_end_tlp_prefix_blocking"], True)  # bit 12
+        self.assertEqual(devctl2["obff_enable"], 3)  # bits 14:13
+        self.assertEqual(devctl2["obff_enable_name"], "WAKE#")
+        self.assertIs(devctl2["initiate_flr"], False)  # bit 15 unchanged
+        # Bits 11:13 all set were the old 3-bit OBFF field (value 7);
+        # correctly they are EPR Request + Blocking + OBFF Enable 1.
+        fields, _cfg = self.pcie_fields(devctl2=7 << 11)
+        devctl2 = fields["device_control_2"]
+        self.assertEqual(devctl2["obff_enable"], 1)
+        self.assertEqual(devctl2["obff_enable_name"], "Message A")
+        self.assertIs(devctl2["end_end_tlp_prefix_blocking"], True)
+
+
+class TestBar64Pairing(unittest.TestCase):
+    """Regression tests for 64-bit BAR pairing (QEMU BAR0/BAR1)."""
+
+    def cfg_with_bars(self, bar_values, header_type=0):
+        cfg = bytearray(make_cfg(header_type=header_type))
+        for i, value in enumerate(bar_values):
+            struct.pack_into("<I", cfg, 0x10 + i * 4, value)
+        return bytes(cfg)
+
+    def test_mem64_bar0_bar1_merged(self):
+        cfg = self.cfg_with_bars([0xFEBB0004, 0x00000002])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual(len(bars), 5)  # 6 slots, BAR0+BAR1 merged into one
+        self.assertEqual([b["index"] for b in bars], [0, 2, 3, 4, 5])
+        bar0 = bars[0]
+        self.assertEqual(bar0["kind"], "Mem64")
+        self.assertEqual(bar0["value"], 0x2_FEBB0000)
+        self.assertEqual(bar0["address"], 0x2_FEBB0000)
+        self.assertEqual(bar0["value_hex"], "0x00000002FEBB0000")
+        self.assertEqual(bar0["raw_low"], 0xFEBB0004)
+        self.assertEqual(bar0["raw_high"], 0x00000002)
+        self.assertIs(bar0["prefetchable"], False)
+        # JSON view: one entry for the pair, merged address.
+        parsed = json.loads(json.dumps(sp.decode_config(cfg, "03:00.0")))
+        self.assertEqual(len(parsed["header"]["bars"]), 5)
+        self.assertEqual(parsed["header"]["bars"][0]["value"], 0x2_FEBB0000)
+        # Text view: single merged line, no independent BAR1 line.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sp.print_header(cfg)
+        text = out.getvalue()
+        self.assertIn("BAR0-1 (Mem64)", text)
+        self.assertIn("0x00000002FEBB0000", text)
+        self.assertNotIn("BAR1 (Mem32)", text)
+
+    def test_mem64_bar0_with_zero_high_dword(self):
+        cfg = self.cfg_with_bars([0xFEBB0004, 0x00000000])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual(len(bars), 5)
+        self.assertEqual(bars[0]["value"], 0xFEBB0000)
+        self.assertEqual(bars[0]["raw_high"], 0)
+
+    def test_mem64_prefetchable_preserved(self):
+        cfg = self.cfg_with_bars([0xFEBB000C, 0x00000001])
+        bar0 = sp.decode_header(cfg)["bars"][0]
+        self.assertEqual(bar0["kind"], "Mem64 Prefetch")
+        self.assertIs(bar0["prefetchable"], True)
+        self.assertEqual(bar0["value"], 0x1_FEBB0000)
+
+    def test_type1_mem64_pair(self):
+        cfg = self.cfg_with_bars([0xFEBB0004, 0x00000002], header_type=1)
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual(len(bars), 1)  # Type 1 has only BAR0/BAR1
+        self.assertEqual(bars[0]["value"], 0x2_FEBB0000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sp.print_header(cfg)
+        self.assertIn("BAR0-1 (Mem64)", out.getvalue())
+
+    def test_io_and_mem32_unchanged(self):
+        cfg = self.cfg_with_bars([0x0000C001, 0xFE000000, 0xFE100008])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual(len(bars), 6)
+        self.assertEqual(bars[0]["kind"], "IO")
+        self.assertEqual(bars[0]["value"], 0x0000C001)
+        self.assertEqual(bars[0]["address"], 0x0000C000)
+        self.assertEqual(bars[1]["kind"], "Mem32")
+        self.assertEqual(bars[1]["value"], 0xFE000000)
+        self.assertEqual(bars[2]["kind"], "Mem32 Prefetch")
+        self.assertIs(bars[2]["prefetchable"], True)
+
+    def test_two_mem64_pairs_and_odd_index_pair(self):
+        cfg = self.cfg_with_bars([0xFEBB0004, 1, 0xFE000004, 2, 0, 0])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual([b["index"] for b in bars], [0, 2, 4, 5])
+        self.assertEqual(bars[1]["value"], 0x2_FE000000)
+        # A Mem64 type at an odd index still merges with its successor.
+        cfg = self.cfg_with_bars([0xFE000000, 0xFE100004, 3, 0, 0, 0])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual([b["index"] for b in bars], [0, 1, 3, 4, 5])
+        self.assertEqual(bars[1]["value"], 0x3_FE100000)
+
+    def test_mem64_in_last_slot_does_not_crash(self):
+        cfg = self.cfg_with_bars([0, 0, 0, 0, 0, 0xFE000004])
+        bars = sp.decode_header(cfg)["bars"]
+        self.assertEqual(len(bars), 6)  # no BAR6 to merge with
+        self.assertEqual(bars[5]["index"], 5)
+        self.assertEqual(bars[5]["kind"], "Mem64")
+        self.assertEqual(bars[5]["value"], 0xFE000000)
+        self.assertIsNone(bars[5]["raw_high"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sp.print_header(cfg)  # must not raise
+        self.assertIn("BAR5 (Mem64)", out.getvalue())
+
+
 class TestDecodeAer(unittest.TestCase):
     def setUp(self):
         self.fields = ext_fields(make_rich_cfg(), 0x0001)

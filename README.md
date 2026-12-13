@@ -6,7 +6,7 @@ simplePCI 是輕量級 PCI/PCIe Configuration Space 解析與操作工具，以 
 
 ## 功能特色
 
-- 讀取並解析 PCI/PCIe Header（Vendor/Device、Command/Status、BAR、Subsystem、Interrupt 等欄位），依 Header Type 分流 Type 0（endpoint）與 Type 1（bridge）欄位，BAR 附 Memory/IO、32/64-bit、prefetchable 簡易解碼，Class Code 附基本分類名稱
+- 讀取並解析 PCI/PCIe Header（Vendor/Device、Command/Status、BAR、Subsystem、Interrupt 等欄位），依 Header Type 分流 Type 0（endpoint）與 Type 1（bridge）欄位，BAR 附 Memory/IO、32/64-bit、prefetchable 簡易解碼（64-bit Memory BAR 會與下一個 BAR 合併為單一條目，顯示合併後的 64-bit 位址），Class Code 附基本分類名稱
 - 走訪並列出標準 Capabilities List，顯示各 Cap 的 offset、ID 與名稱；PCI Express Capability 逐項解碼：Device Capabilities/Control/Status、Link Capabilities（Max Link Speed/Width、ASPM Support）、Link Control/Status（Current Link Speed/Width、Link Training）、Slot Capabilities/Control/Status（有 slot 時）、Root 暫存器（Root Port）與 Version 2 的 Device/Link Capabilities 2 等欄位
 - 走訪 PCIe Extended Capabilities（offset 0x100 起），顯示各 Extended Cap 的 offset、ID、版本與名稱，並逐項解碼關鍵欄位：AER（Uncorrectable/Correctable Error Status 與錯誤名稱、Mask/Severity、Error Source Identification）、ACS（Capability/Control 位元、Egress Control Vector）、SR-IOV（TotalVFs、NumVFs、First VF Offset、VF Stride、VF Device ID、Supported/System Page Sizes、VF BAR）、Resizable BAR（每個 BAR 的索引、支援大小與目前大小）、Secondary PCIe（Link Control 3、Lane Error Status、逐 lane Equalization Control）、DPC（Capability/Control/Status、Trigger Reason、Error Source ID）、L1 PM Substates（Capabilities/Control 1/2、T_POWER_ON 換算）
 - `--json` 結構化輸出：同一份解碼結果輸出為 JSON（device、header、capabilities、extended_capabilities 四個區段），供腳本處理；與人類可讀輸出共用解碼邏輯，不會出現兩邊數值不一致
@@ -51,7 +51,7 @@ python3 simplePCI.py -s 03:00.0 --json
 python3 simplePCI.py -s 03:00.0 --json | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['device'])"
 ```
 
-JSON schema：頂層四個鍵。`device` 為裝置摘要（`bdf`、`vendor_id`/`vendor_id_hex`、`device_id`/`device_id_hex`、`header_type`、`class_code`、`class_name`）；`header` 為 64-byte Header 的逐欄位解碼（Type 0 含 `bars` 陣列，每個 BAR 有 `index`/`value`/`value_hex`/`kind`；Type 1 含 bus 與 bridge 欄位）；`capabilities` 與 `extended_capabilities` 為陣列，每個元素含 `offset`/`offset_hex`、`id`/`id_hex`、`name`、`next_offset`（Extended 另含 `version`）與 `fields`。`fields` 以暫存器為單位，每個暫存器為 `{"value": 整數, "value_hex": "0x...", <解碼子欄位>}`：布林子欄位為 `true`/`false`，列舉附 `_name` 字串（如 `current_link_speed_name: "8.0 GT/s (Gen3)"`），大小附 `_bytes` 整數，錯誤狀態附錯誤名稱清單（如 AER 的 `errors`）。尚未逐項解碼的 Cap，其 `fields` 為空物件 `{}`。
+JSON schema：頂層四個鍵。`device` 為裝置摘要（`bdf`、`vendor_id`/`vendor_id_hex`、`device_id`/`device_id_hex`、`header_type`、`class_code`、`class_name`）；`header` 為 64-byte Header 的逐欄位解碼（Type 0 含 `bars` 陣列，每個 BAR 有 `index`/`value`/`value_hex`/`kind`/`prefetchable`/`address`/`address_hex`，64-bit Memory BAR 合併為單一條目、`value` 為合併後的 64-bit 位址並另附 `raw_low`/`raw_high` 原始 dword；Type 1 含 bus 與 bridge 欄位）；`capabilities` 與 `extended_capabilities` 為陣列，每個元素含 `offset`/`offset_hex`、`id`/`id_hex`、`name`、`next_offset`（Extended 另含 `version`）與 `fields`。`fields` 以暫存器為單位，每個暫存器為 `{"value": 整數, "value_hex": "0x...", <解碼子欄位>}`：布林子欄位為 `true`/`false`，列舉附 `_name` 字串（如 `current_link_speed_name: "8.0 GT/s (Gen3)"`），大小附 `_bytes` 整數，錯誤狀態附錯誤名稱清單（如 AER 的 `errors`）。尚未逐項解碼的 Cap，其 `fields` 為空物件 `{}`。
 
 寫入 Configuration Space（範例：將 Command Register 設為 `0x0007`；16-bit 暫存器建議用 `--width 2`，避免連同相鄰欄位一起寫入）：
 
@@ -369,7 +369,7 @@ make test
 python3 -m unittest -v test_simplePCI
 ```
 
-測試以假 config bytes 與 mock 的 sysfs 讀寫執行，不需硬體與 root，共 55 個測試，覆蓋：BDF 驗證、標準與 Extended Capabilities 走訪（含遮罩、成環、截斷防護）、寫入對齊與範圍驗證、FLR 支援判斷讀取 Device Capabilities bit 28 與 Device Control 2 的 read-modify-write、Hot Reset de-assert 前重讀、Link Disable 的 Port Type 檢查、`-w` 寫入路徑、Type 0/Type 1 Header 輸出；以及逐項解碼：合成 config space（`make_rich_cfg()`）斷言 PCIe Capability 的 Link Speed/Width、ASPM、Slot/Root/Version 2 暫存器與 AER、ACS、SR-IOV、Resizable BAR、Secondary PCIe、DPC、L1 PM Substates 的關鍵欄位值，`--json` 輸出可被 `json.loads` 解析且欄位正確、與寫入/reset 混用被拒絕（exit code 2）、截斷的 Extended Cap 不崩潰。硬體相關的實際 reset 行為與解碼欄位的實機對照仍需在真實裝置上驗證。
+測試以假 config bytes 與 mock 的 sysfs 讀寫執行，不需硬體與 root，共 67 個測試，覆蓋：BDF 驗證、標準與 Extended Capabilities 走訪（含遮罩、成環、截斷防護）、寫入對齊與範圍驗證、FLR 支援判斷讀取 Device Capabilities bit 28 與 Device Control 2 的 read-modify-write、Hot Reset de-assert 前重讀、Link Disable 的 Port Type 檢查、`-w` 寫入路徑、Type 0/Type 1 Header 輸出；以及逐項解碼：合成 config space（`make_rich_cfg()`）斷言 PCIe Capability 的 Link Speed/Width、ASPM、Slot/Root/Version 2 暫存器與 AER、ACS、SR-IOV、Resizable BAR、Secondary PCIe、DPC、L1 PM Substates 的關鍵欄位值，`--json` 輸出可被 `json.loads` 解析且欄位正確、與寫入/reset 混用被拒絕（exit code 2）、截斷的 Extended Cap 不崩潰。另含 QEMU 實測迴歸測試：DevCap2/DevCtl2 欄位位置（以實測原始值 `0x00300000` 斷言 ExtFmt/EETLP/MaxEETLP 解碼與文字輸出不誤報 10-bit Tag Requester）與 64-bit BAR 配對合併（Type 0/Type 1、prefetchable、高 dword 為 0、奇數索引與最後一個 slot 的截斷情況）。硬體相關的實際 reset 行為仍需在真實裝置上驗證。
 
 ## 授權
 
