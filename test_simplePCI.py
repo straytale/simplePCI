@@ -913,5 +913,32 @@ class TestJsonCli(unittest.TestCase):
         self.assertIn("Downstream Port Containment (DPC)", text)
 
 
+class TestCapEnd(unittest.TestCase):
+    def test_cap_end_uses_next_higher_offset(self):
+        offsets = [0x40, 0x50, 0x90]
+        self.assertEqual(sp._cap_end(0x40, offsets, 256), 0x50)
+        self.assertEqual(sp._cap_end(0x50, offsets, 256), 0x90)
+        self.assertEqual(sp._cap_end(0x90, offsets, 256), 256)
+
+    def test_descending_chain_bounds_pcie_decode(self):
+        # Chain order need not ascend: PM at 0x50 -> PCIe at 0x40 -> end.
+        # The PCIe decoder must stop at 0x50, not run to the config end
+        # and decode the PM bytes as LinkCap2.
+        cfg = bytearray(make_cfg())
+        cfg[0x34] = 0x50  # caps pointer -> PM cap first
+        cfg[0x50] = 0x01  # PM cap
+        cfg[0x51] = 0x40  # next -> PCIe cap at 0x40 (descending)
+        cfg[0x40] = 0x10  # PCIe cap
+        cfg[0x41] = 0x00  # end of list
+        struct.pack_into("<H", cfg, 0x40 + 0x02, 2)  # PCIe cap version 2
+        # Nonzero garbage where LinkCap2 (0x40+0x2C) would land, inside
+        # the PM cap's region past the 0x50 boundary.
+        struct.pack_into("<I", cfg, 0x40 + 0x2C, 0xFFFFFFFF)
+        caps = sp.decode_capabilities(bytes(cfg))
+        pcie = [c for c in caps if c["id"] == 0x10]
+        self.assertEqual(len(pcie), 1)
+        self.assertNotIn("link_capabilities_2", pcie[0]["fields"])
+
+
 if __name__ == "__main__":
     unittest.main()

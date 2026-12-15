@@ -1295,12 +1295,23 @@ EXT_CAP_DECODERS = {
 
 
 # ---------------- whole-config decode ----------------
+def _cap_end(ofs: int, offsets: list, limit: int) -> int:
+    """End bound for the capability at ofs: the next capability start
+    above ofs, or limit when none follows. The linked-list next
+    pointer alone is not a safe bound, since the chain is not
+    guaranteed to be in ascending offset order."""
+    following = [o for o in offsets if o > ofs]
+    return min(following) if following else limit
+
+
 def decode_capabilities(cfg: bytes) -> list:
     """Decode the standard Capabilities List into structured entries."""
+    caps = walk_capabilities(cfg)
+    offsets = sorted(ofs for ofs, _, _ in caps)
+    limit = min(PCI_CONFIG_SIZE_STD, len(cfg))
     decoded = []
-    for ofs, capid, nxt in walk_capabilities(cfg):
-        cap_end = nxt if nxt > ofs else min(PCI_CONFIG_SIZE_STD, len(cfg))
-        cap_end = min(cap_end, len(cfg))
+    for ofs, capid, nxt in caps:
+        cap_end = _cap_end(ofs, offsets, limit)
         entry = {
             "offset": ofs,
             "offset_hex": f"0x{ofs:02X}",
@@ -1331,10 +1342,11 @@ def decode_extended_capabilities(cfg: bytes) -> list:
         if width:
             ctx["link_width"] = width
 
+    caps = walk_extended_capabilities(cfg)
+    offsets = sorted(ofs for ofs, _, _, _ in caps)
     decoded = []
-    for ofs, capid, nxt, ver in walk_extended_capabilities(cfg):
-        cap_end = nxt if nxt > ofs else len(cfg)
-        cap_end = min(cap_end, len(cfg))
+    for ofs, capid, nxt, ver in caps:
+        cap_end = _cap_end(ofs, offsets, len(cfg))
         entry = {
             "offset": ofs,
             "offset_hex": f"0x{ofs:03X}",
